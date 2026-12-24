@@ -33,13 +33,102 @@ Methods:
 import numpy as np
 import pandas as pd
 
-__all__ = ("iccf", "ccf_lag", "vn_lag", "zdcf", "zdcf_lag", "gp_lag", "von_neumann", "fit_drw", "overlap_weight",
+__all__ = ("hbeta_light_curve", "iccf", "ccf_lag", "vn_lag", "zdcf", "zdcf_lag", "gp_lag", "von_neumann", "fit_drw", "overlap_weight",
            "primary_peak", "component_reverberation", "ComponentReverberation",
            "rms_spectrum", "Reverberation")
 
 C_KMS = 299792.458
 G_MSUN = 1.32712440018e20        # G M_sun, m^3 s^-2
 LIGHT_DAY = 2.59020683712e13     # m
+
+
+def _amplitudes(flux, weight, columns):
+    """Weighted linear fit of ``columns`` to each row: the first two amplitudes and their errors, raised where chi2/dof > 1."""
+    out = []
+    for f, w in zip(flux, weight):
+        a = columns.T * w
+        cov = np.linalg.pinv(a @ columns)
+        p = cov @ (a @ f)
+        dof = max(int((w > 0).sum()) - columns.shape[1], 1)
+        out.append((p[:2], np.sqrt(np.diag(cov)[:2] * max(np.sum(w * (f - columns @ p) ** 2) / dof, 1.0))))
+    return np.array(out)
+
+
+def hbeta_light_curve(epochs, calibration_sigma=0.05, iterations=3):
+    """
+    Hbeta light curve without a model of each spectrum, from profiles that are fixed in time.
+
+    The mean spectrum of all epochs gives the profile of Hbeta and of [OIII] 4959,5007. Each epoch is fitted with these two
+    profiles and a straight continuum. The [OIII] amplitude is the flux scale of the epoch, the Hbeta amplitude over that
+    scale its line flux. On noisy spectra this is much more precise than a sum over the line, because every pixel counts by
+    its noise.
+
+    It needs [OIII], and it assumes that the profile of Hbeta keeps its shape and that [OIII] is constant and fully inside
+    the slit or fibre. The flux is that of the whole line, with its narrow part. For widths and for changes of the profile
+    use :func:`fantasy_agn.fit_epochs`.
+
+    :param epochs: spectra of one object in the rest frame.
+    :param calibration_sigma: how well the fluxes of the spectra are calibrated already, as a fraction (0.05: 5%). The [OIII]
+        lines correct only what they measure better. None: trust [OIII] alone.
+    :returns: DataFrame with ``mjd``, ``flux``, ``flux_err``, ``scale`` and ``scale_err``. ``flux_err`` includes the error
+        of the scale, added as if independent of that of the line, which makes it up to a quarter too large in simulations;
+        calibrated spectrum = spectrum / ``scale``.
+    """
+    epochs = list(epochs)
+    if len(epochs) < 3:
+        raise ValueError("a light curve from the mean profile needs at least 3 epochs")
+    if not all(e.rest_frame for e in epochs):
+        raise ValueError("the spectra must be in the rest frame: call to_rest_frame() first")
+    if calibration_sigma is not None and not calibration_sigma > 0:
+        raise ValueError("calibration_sigma must be positive, or None")
+    grid = np.arange(4740.0, 5131.0)
+    flux, weight = np.zeros((2, len(epochs), grid.size))
+    for k, e in enumerate(epochs):
+        g = e.good
+        if g.sum() < 2 or e.wave[g][0] > grid[0] or e.wave[g][-1] < grid[-1]:
+            raise ValueError(f"epoch {k}: the spectrum must cover 4740-5130 A in the rest frame")
+        flux[k] = np.interp(grid, e.wave[g], e.flux[g])
+        near = np.abs(grid - e.wave[g][np.clip(np.searchsorted(e.wave[g], grid), 0, g.sum() - 1)])
+        step = np.gradient(e.wave[g])
+        # masked pixels carry no weight; a pixel wider or narrower than the grid keeps its information
+        weight[k] = np.where(near <= 3 * np.median(step), 1 / np.interp(grid, e.wave[g], e.err[g] * np.sqrt(step)) ** 2, 0.0)
+
+    def between(mean, a, b):
+        """Straight line through the medians of two windows."""
+        return np.interp(grid, [grid[w].mean() for w in (a, b)], [np.median(mean[w]) for w in (a, b)])
+
+    def span(a, b):
+        return (grid > a) & (grid < b)
+
+    x, scale = (grid - 4900.0) / 200.0, np.ones(len(epochs))
+    for _ in range(iterations):
+        f, w = flux / scale[:, None], weight * scale[:, None] ** 2
+        total = w.sum(axis=0)
+        mean = np.sum(w * f, axis=0) / np.where(total > 0, total, 1.0)
+        narrow = np.zeros(grid.size)
+        for a, b in ((4940, 4975), (4985, 5025)):
+            line = span(a, b)
+            narrow[line] = (mean - between(mean, span(a - 6, a + 6), span(b - 6, b + 6)))[line]
+        rest = mean - between(mean, span(4740, 4775), span(5085, 5130))
+        broad = np.where(span(4780, 5080), rest - narrow, 0.0)
+        oiii = _amplitudes(flux, weight, np.column_stack([narrow, broad, np.ones(grid.size), x]))[:, :, 0]
+        level = np.median(oiii[:, 0])
+        if not level > 0:
+            raise ValueError("no [OIII] in the mean spectrum: the epochs cannot be calibrated with it")
+        off, err = oiii[:, 0] / level - 1, oiii[:, 1] / level
+        trust = 1.0 if calibration_sigma is None else calibration_sigma ** 2 / (calibration_sigma ** 2 + err ** 2)
+        # a scale far from 1 is a failed [OIII] fit or a lost spectrum
+        scale, scale_err = np.maximum(1 + off * trust, 0.1), err * np.sqrt(trust)
+
+    f, w = flux / scale[:, None], weight * scale[:, None] ** 2
+    total = w.sum(axis=0)
+    mean = np.sum(w * f, axis=0) / np.where(total > 0, total, 1.0)
+    line = span(4780, 4940)
+    profile = np.where(line, mean - between(mean, span(4740, 4775), span(5085, 5130)), 0.0)
+    use = span(4740, 4940) | span(5085, 5130)
+    hb = _amplitudes(f[:, use], w[:, use], np.column_stack([profile, np.ones(grid.size), x])[use])[:, :, 0] * profile.sum()
+    return pd.DataFrame({"mjd": [np.nan if e.mjd is None else e.mjd for e in epochs], "flux": hb[:, 0],
+                         "flux_err": np.hypot(hb[:, 1], hb[:, 0] * scale_err / scale), "scale": scale, "scale_err": scale_err})
 
 
 # ------------------------------------------------------------------ ICCF

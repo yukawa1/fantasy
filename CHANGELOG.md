@@ -16,8 +16,12 @@
 - `errors="mcmc", mcmc={"sampler": "marginal"}`: a sampler that integrates the line and continuum amplitudes out and moves only
   the widths, shifts, slopes and ratios. Same posterior as the default sampler. On noisy spectra use it with a prior on the
   line strengths.
+- `fa.rm.hbeta_light_curve(spectra)`: the Hbeta light curve and the flux scale of each epoch from line profiles that are fixed
+  in time, calibrated on [OIII]. On SDSS-RM quasars it follows the published light curves to about 3%, against 9% for a sum
+  over the line and 6% for the joint fit.
 - `benchmark/recovery.py`: fits 96 bright SDSS quasars, adds noise and measures how well the fits recover them.
 - `benchmark/repeat.py`: the same on real repeat spectra of SDSS-RM quasars, against their published light curves.
+- `benchmark/lags.py`: Hbeta lags of 34 SDSS-RM quasars from these light curves, against the published lags.
 
 ### Fixed
 

@@ -2,7 +2,7 @@
 Hbeta lags of SDSS-RM quasars: do better light curves from the fits give better lags?
 
 The Hbeta light curves of a joint fit with priors, of separate fits, of a sum over the line without a model and of that sum with
-the flux scales of the joint fit are each paired with the same photometry (g and i, Bok and CFHT) and measured with the same method, as are the published
+the flux scales of the joint fit, and of line profiles fixed in time (``rm.hbeta_light_curve``) are each paired with the same photometry (g and i, Bok and CFHT) and measured with the same method, as are the published
 Hbeta light curves. The lags are compared with the published ones (Grier et al. 2017, rest frame, erratum of 2018), which use the
 same spectra of 2014, so this tests the light curves, not the lags themselves.
 
@@ -26,7 +26,9 @@ import fantasy_agn as fa
 from fantasy_agn import rm as rv
 
 CURVES = ["published", "as observed: no model", "as observed: one by one", "as observed: joint",
-          "as observed: sum, joint calibration", "S/N 4: no model", "S/N 4: joint"]
+          "as observed: sum, joint calibration", "as observed: fixed profiles", "S/N 4: no model", "S/N 4: joint",
+          "S/N 4: fixed profiles"]
+TUNED = LAGGED[::2]                                # the method of the fixed profiles was chosen on these
 RANGE = (-100.0, 100.0)                            # days, observed frame, as in the published analysis
 
 
@@ -52,6 +54,10 @@ def line(fits):
     return np.array([(g["flux"], g["flux_err"]) for g in got], float)
 
 
+def fixed(epochs):
+    return rv.hbeta_light_curve(epochs)[["flux", "flux_err"]].to_numpy()
+
+
 def fit(job):
     folder, rm = job
     file = os.path.join(folder, "lagfits", f"{rm}.pkl")
@@ -68,6 +74,7 @@ def fit(job):
         together, direct = fa.fit_epochs(epochs, prior, **joint).epochs, summed(epochs)
         store(file, {"mjd": np.array([e.mjd for e in epochs]),
                      "as observed: no model": direct, "S/N 4: no model": summed(low),
+                     "as observed: fixed profiles": fixed(epochs), "S/N 4: fixed profiles": fixed(low),
                      "as observed: joint": line(together),
                      "as observed: sum, joint calibration": direct / np.array([[r.scale] for r in together]),
                      "S/N 4: joint": line(fa.fit_epochs(low, prior, **joint).epochs),
@@ -180,4 +187,5 @@ if __name__ == "__main__":
             names = ["rm", "curve", "method", "lag", "minus", "plus", "published", "published_minus", "published_plus"]
             pd.DataFrame([r for d in done for r in d], columns=names).to_csv(os.path.join(folder, "lags.csv"), index=False)
     else:
-        print(report(folder).round(2).to_string(index=False))
+        for name, sample in (("all", None), ("not used for tuning", [q for q in LAGGED if q not in TUNED])):
+            print(name, report(folder, sample).round(2).to_string(index=False), sep="\n")

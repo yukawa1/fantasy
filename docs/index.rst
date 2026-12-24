@@ -47,6 +47,7 @@ If you are using this code in your research, please cite the following papers:
    host
    uncertainties
    priors
+   light_curves
    fantasy_agn
 
 Indices and tables
