@@ -33,7 +33,7 @@ def _first_start_notice():
 
 _first_start_notice()
 
-from . import desi, examples, ml, ozdes, presets, rm, sdss, templates
+from . import desi, examples, ml, ozdes, population, presets, rm, sdss, templates
 from .host import StellarPopulation
 from .components import (Absorption, Blackbody, Calibration, BalmerContinuum, BrokenPowerLaw, Component, Extinction, FeII,
                          HighOrderBalmer, HostGalaxy, Lines, Polynomial, PowerLaw)
@@ -79,7 +79,7 @@ __all__ = [
     "FitResult", "MultiEpochResult", "Lines", "FeII", "HighOrderBalmer", "PowerLaw",
     "BrokenPowerLaw", "Polynomial", "BalmerContinuum", "HostGalaxy", "StellarPopulation",
     "Extinction", "Absorption", "Blackbody", "Calibration",
-    "templates", "desi", "sdss", "ozdes", "rm", "ml", "examples", "Component",
+    "templates", "desi", "sdss", "ozdes", "population", "rm", "ml", "examples", "Component",
     "Parameter", "ParameterSet", "Prior", "StrengthPrior", "learn_prior", "learn_strength_prior", "load_prior", "LINES", "LINE_SETS", "line_set", "line_wavelength", "line_table", "lines_in", "line_info",
     "read_line_list",
     "fitzpatrick99",

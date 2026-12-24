@@ -165,6 +165,18 @@ def _response(mean, spread, n=16):
     return gamma.ppf((np.arange(n) + 0.5) / n, shape) * mean / shape
 
 
+def _mean_decay(t, delays, tau):
+    """Mean of exp(-|t - d| / tau) over the delays d, for an array of times. Sums over the sorted delays, so it is fast for many times."""
+    d = np.sort(np.ravel(delays))
+    k = np.searchsorted(d, t)
+    origin = d[0]
+    up = np.append(0.0, np.cumsum(np.exp((d - d[-1]) / tau)))                 # delays before t, relative to the longest
+    down = np.append(np.cumsum(np.exp((origin - d[::-1]) / tau))[::-1], 0.0)  # delays after t, relative to the shortest
+    before = np.where(k > 0, up[k] * np.exp(np.minimum(d[-1] - t, tau * 700) / tau), 0.0)
+    after = np.where(k < d.size, down[k] * np.exp(np.minimum(t - origin, tau * 700) / tau), 0.0)
+    return (before + after) / d.size
+
+
 def _driver_fits(t, f, e, n=3):
     """The ``n`` best damping times of a damped random walk: (log likelihood, damping time, amplitude)."""
     d, fits = np.abs(t[:, None] - t), []
@@ -227,8 +239,8 @@ def response_lag(line, continuum, max_lag=150.0, spreads=(0.3, 0.6, 1.0), n_lags
         for spread in spreads:
             for k, mean in enumerate(lags):
                 d = _response(mean, spread)
-                cross = sigma ** 2 * np.exp(-np.abs(to_cont[:, :, None] - d) / tau).mean(axis=-1)
-                own = sigma ** 2 * np.exp(-np.abs(apart[:, :, None] - (d[:, None] - d).ravel()) / tau).mean(axis=-1)
+                cross = sigma ** 2 * _mean_decay(to_cont, d, tau)
+                own = sigma ** 2 * _mean_decay(apart, d[:, None] - d, tau)
                 # in units of the line errors, with the covariance diagonal
                 w, q = np.linalg.eigh((own - cross @ inv @ cross.T) / ye[:, None] / ye)
                 data, pred, const = (q.T @ (v / ye) for v in (y, cross @ known, np.ones(t.size)))

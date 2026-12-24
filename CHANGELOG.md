@@ -19,7 +19,13 @@
 - `fa.rm.hbeta_light_curve(spectra)`: the flux and the change of width of broad Hbeta, and the flux scale of each epoch, from
   the mean spectrum of the object, calibrated on [OIII].
 - `fa.rm.response_lag(line, continuum)`: the lag of a line that responds over a range of delays. On simulated quasars its 68%
-  intervals hold the true mean delay 77% of the time, against about 15% for `gp_lag`, which assumes one delay.
+  intervals hold the true mean delay 77% of the time, against about 15% for `gp_lag`, which assumes one delay. Its sums over
+  the delays are exact and take about a second for 90 epochs.
+- `fa.population.fit_size_luminosity(lags, log_l, z)`: the size-luminosity relation and its scatter from many quasars at once.
+  Each enters with the whole likelihood of its lag, so those without a clear lag count too. `stray=True` also fits the share of
+  quasars that do not follow the relation.
+- `benchmark/population_simulation.py`: whether that fit gives back a known relation, from simulated spectra with the noise of
+  the SDSS-RM quasars, for one to seven seasons and for gas like and unlike that of the lag model.
 - `benchmark/recovery.py`: fits 96 bright SDSS quasars, adds noise and measures how well the fits recover them.
 - `benchmark/repeat.py`: the same on real repeat spectra of SDSS-RM quasars, against their published light curves.
 - `benchmark/lags.py`: Hbeta lags of 34 SDSS-RM quasars from these light curves, against the published lags.
