@@ -40,7 +40,13 @@ RUNS = {"1 season": ({}, KINDS, 1, 1, 0), "4 seasons": ({}, KINDS, 4, 1, 0), "7 
         "1 season, half noise": ({}, KINDS, 1, 0.5, 0), "7 seasons, half noise": ({}, KINDS, 7, 0.5, 0),
         "7 seasons, slope 0.3, scatter 0.1": ({"slope": 0.3, "scatter": 0.1}, KINDS, 7, 1, 0),
         "7 seasons, scatter 0.4": ({"scatter": 0.4}, KINDS, 7, 1, 0),
-        "7 seasons, 20% stray": ({}, KINDS, 7, 1, 0.2)}
+        "7 seasons, 20% stray": ({}, KINDS, 7, 1, 0.2),
+        "4 seasons, scatter 0.4": ({"scatter": 0.4}, KINDS, 4, 1, 0),
+        "4 seasons, slope 0.3, scatter 0.1": ({"slope": 0.3, "scatter": 0.1}, KINDS, 4, 1, 0),
+        "4 seasons, other gas": ({}, OTHER, 4, 1, 0), "4 seasons, other gas, scatter 0.4": ({"scatter": 0.4}, OTHER, 4, 1, 0),
+        "4 seasons, 20% stray": ({}, KINDS, 4, 1, 0.2)}
+KEEP = ["lags", "prob", "strengths", "spreads", "joint", "unrelated"]
+STRENGTH_SCATTER = 0.2                             # dex, between quasars
 
 
 def download(folder):
@@ -109,6 +115,7 @@ def quasar(job):
     size = 10 ** (relation["norm"] + relation["slope"] * (lum - 44) + relation["scatter"] * rng.normal())
     delay, v, response, share, _ = clouds(kind, 20.0, fwhm, rng)
     delay = delay * size / (np.sum(share * response * delay) / np.sum(share * response))
+    response = response * 10 ** np.clip(rng.normal(0, STRENGTH_SCATTER), -0.5, 0.3)
     phot, spec = campaign(phot, spec, seasons, rng)
     days = np.arange(min(phot[0, 0], spec[0, 0]) - np.percentile(delay, 99.9) * (1 + z) - 10, max(phot[-1, 0], spec[-1, 0]) + 5)
     tau = 10 ** rng.uniform(np.log10(80), np.log10(400))
@@ -138,10 +145,10 @@ def quasar(job):
     try:
         c = rv.hbeta_light_curve(spectra)
         ok = (c.flux_err > 0) & (c.flux > 0)
-        r = rv.response_lag((c.mjd[ok], c.flux[ok], c.flux_err[ok]), cont, max_lag=600)
+        r = rv.response_lag((c.mjd[ok], c.flux[ok], c.flux_err[ok]), cont, max_lag=600, drivers=1)
     except (ValueError, np.linalg.LinAlgError) as exc:     # no usable light curve: nothing is known about the lag
         return {**out, "failed": str(exc)}
-    return {**out, "failed": "", "lags": r["lags"], "prob": r["prob"], "lag": r["tau_cen"] / (1 + z),
+    return {**out, "failed": "", **{k: r[k] for k in KEEP}, "lag": r["tau_cen"] / (1 + z),
             "minus": r["tau_err_lo"] / (1 + z), "plus": r["tau_err_hi"] / (1 + z)}
 
 
@@ -171,22 +178,23 @@ def recover(job):
     """The relation of one sample with each method."""
     name, n, k, d = job
     truth, rows = {**TRUTH, **RUNS[name][0]}, []
-    good = clear(d)
-    whole = d[["lags", "prob"]].to_dict("records")
-    ways = {"joint, all quasars": (whole, d, False), "joint, clear lags only": (d[good][["lags", "prob"]].to_dict("records"), d[good], False),
-            "usual, clear lags only": (usual(d[good]), d[good], False)}
-    if "stray" in name or name == "7 seasons":
-        ways["joint, all, stray share"] = whole, d, True
+    good, y, x = clear(d), np.log10(d["size"]), d.lum - 44
+    slope, norm = np.polyfit(x, y, 1)
+    drawn = {"norm": norm, "slope": slope, "scatter": np.std(y - norm - slope * x, ddof=2)}
+    whole = d[KEEP].to_dict("records")
+    ways = {"joint, all quasars": (whole, d, False), "joint, strengths not learned": (d[["lags", "prob"]].to_dict("records"), d, False),
+            "joint, clear lags only": (d[good][KEEP].to_dict("records"), d[good], False),
+            "usual, clear lags only": (usual(d[good]), d[good], False), "joint, all, stray share": (whole, d, True)}
     for way, (lags, part, stray) in ways.items():
         if len(part) < 5:
             continue
-        r = fit_size_luminosity(lags, part.lum.to_numpy(), part.z.to_numpy(), stray=stray, points=25)
+        r = fit_size_luminosity(lags, part.lum.to_numpy(), part.z.to_numpy(), stray=stray, steps=1000)
         for key, true in truth.items():
-            rows.append((name, way, n, k, len(part), key, true, r.median[key], r.low[key], r.high[key]))
+            rows.append((name, way, n, k, len(part), key, true, drawn[key], r.median[key], r.low[key], r.high[key]))
     return rows
 
 
-def report(folder, sizes=(50, 100, 200)):
+def report(folder, sizes=(100, 200)):
     jobs, single = [], []
     for name in RUNS:
         file = os.path.join(folder, "population", name + ".pkl")
@@ -204,14 +212,14 @@ def report(folder, sizes=(50, 100, 200)):
           .round(3).to_string(index=False), "\n")
     with ProcessPoolExecutor(os.cpu_count()) as ex:
         rows = [r for part in ex.map(recover, jobs) for r in part]
-    d = pd.DataFrame(rows, columns=["run", "way", "n", "k", "used", "key", "true", "got", "low", "high"])
+    d = pd.DataFrame(rows, columns=["run", "way", "n", "k", "used", "key", "true", "drawn", "got", "low", "high"])
     d.to_pickle(os.path.join(folder, "population", "report.pkl"))
-    d["bias"], d["error"] = d.got - d.true, (d.high - d.low) / 2
+    d["bias"], d["error"] = d.got - d.drawn, (d.high - d.low) / 2
     d["within_1_sigma"] = (d.low <= d.true) & (d.true <= d.high)
     g = d.groupby(["key", "run", "way", "n"], sort=False)
     t = g.agg(samples=("got", "size"), used=("used", "mean"), true=("true", "first"), mean=("got", "mean"), bias=("bias", "mean"),
               spread=("got", "std"), error=("error", "mean"), within_1_sigma=("within_1_sigma", "mean"))
-    t["bias_err"] = t.spread / np.sqrt(t.samples)
+    t["bias_err"] = g["bias"].std() / np.sqrt(t.samples)
     print(t.round(3).to_string())
 
 

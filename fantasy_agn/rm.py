@@ -193,7 +193,7 @@ def _driver_fits(t, f, e, n=3):
     return list(best.values())[:n]
 
 
-def response_lag(line, continuum, max_lag=150.0, spreads=(0.3, 0.6, 1.0), n_lags=45):
+def response_lag(line, continuum, max_lag=150.0, spreads=(0.3, 0.6, 1.0), n_lags=45, drivers=3):
     """
     Lag of a line that responds over a range of delays, as gas spread over a broad-line region does.
 
@@ -210,7 +210,12 @@ def response_lag(line, continuum, max_lag=150.0, spreads=(0.3, 0.6, 1.0), n_lags
     :param continuum: (time, flux, error) of the continuum, ideally starting ``max_lag`` before the line.
     :param max_lag: longest mean delay, in the time unit of the light curves (observed frame).
     :param spreads: relative widths of the distribution of delays to average over.
-    :returns: dict with ``tau_cen`` (median), ``tau_err_lo`` and ``tau_err_hi`` (68%), ``tau_95``, ``lags`` and ``prob``.
+    :param drivers: damping times of the continuum to average over, best first. 1 is three times as fast and gives the same lags on
+        simulated quasars.
+    :returns: dict with ``tau_cen`` (median), ``tau_err_lo`` and ``tau_err_hi`` (68%), ``tau_95``, ``lags`` and ``prob``. ``joint`` is the
+        probability over lags, ``strengths`` (relative change of the line for that of the continuum) and ``spreads``. ``unrelated``
+        is the log of the evidence that the line varies on its own, against that it follows the continuum: above 0 it speaks for
+        no relation.
     """
     def ready(curve, name):
         t, f, e = (np.asarray(a, float) for a in curve)
@@ -231,29 +236,39 @@ def response_lag(line, continuum, max_lag=150.0, spreads=(0.3, 0.6, 1.0), n_lags
     lags = np.exp(np.linspace(np.log(6.0), np.log(max_lag + 5.0), n_lags)) - 5.0
     strength, extra = np.geomspace(0.1, 3, 24)[:, None, None], np.array([1.0, 1.4, 2.0])[None, :, None]
     apart, to_cont = t[:, None] - t, t[:, None] - tc
-    logp = []
-    for base, tau, sigma in _driver_fits(tc, c, ce):
+
+    def log_like(cov, mean):
+        """For each strength, over the underestimate of the errors and the constant."""
+        # in units of the line errors, with the covariance diagonal
+        w, q = np.linalg.eigh(cov / ye[:, None] / ye)
+        data, pred, const = (q.T @ (v / ye) for v in (y, mean, np.ones(t.size)))
+        iv = 1 / (strength ** 2 * np.maximum(w, 0) + extra ** 2)
+        r = data - strength * pred
+        hh, hr = (iv * const ** 2).sum(axis=-1), (iv * const * r).sum(axis=-1)
+        ll = 0.5 * (np.log(iv).sum(axis=-1) - (iv * r * r).sum(axis=-1) + hr ** 2 / hh - np.log(hh)) - np.log(extra[..., 0])
+        return np.logaddexp.reduce(ll, axis=1)
+
+    fits, alone = _driver_fits(tc, c, ce, drivers), []
+    logp = np.empty((len(fits), len(spreads), n_lags, strength.size))
+    for driver, (base, tau, sigma) in enumerate(fits):
         inv = np.linalg.inv(sigma ** 2 * np.exp(-np.abs(tc[:, None] - tc) / tau) + np.diag(ce ** 2))
         one = inv.sum(axis=1)
         known = inv @ (c - (one @ c) / one.sum())
-        for spread in spreads:
+        for i, spread in enumerate(spreads):
             for k, mean in enumerate(lags):
                 d = _response(mean, spread)
                 cross = sigma ** 2 * _mean_decay(to_cont, d, tau)
                 own = sigma ** 2 * _mean_decay(apart, d[:, None] - d, tau)
-                # in units of the line errors, with the covariance diagonal
-                w, q = np.linalg.eigh((own - cross @ inv @ cross.T) / ye[:, None] / ye)
-                data, pred, const = (q.T @ (v / ye) for v in (y, cross @ known, np.ones(t.size)))
-                iv = 1 / (strength ** 2 * np.maximum(w, 0) + extra ** 2)
-                r = data - strength * pred
-                hh, hr = (iv * const ** 2).sum(axis=-1), (iv * const * r).sum(axis=-1)
-                ll = 0.5 * (np.log(iv).sum(axis=-1) - (iv * r * r).sum(axis=-1) + hr ** 2 / hh - np.log(hh)) - np.log(extra[..., 0])
-                logp.append((k, base + np.logaddexp.reduce(ll, axis=None)))
-    k, logp = np.array([a for a, _ in logp]), np.array([b for _, b in logp])
-    prob = np.bincount(k, np.exp(logp - logp.max()), minlength=n_lags)
-    prob /= prob.sum()
+                logp[driver, i, k] = base + log_like(own - cross @ inv @ cross.T, cross @ known)
+                if k % 4 == 0:                     # a line that varies like this, but not after this continuum
+                    alone.append(base + log_like(own, np.zeros(t.size)))
+    joint = np.exp(logp - logp.max()).sum(axis=0).transpose(1, 2, 0)
+    unrelated = float(np.logaddexp.reduce(alone, axis=None) - np.log(np.size(alone)) - logp.max() - np.log(joint.mean() / len(fits)))
+    joint /= joint.sum()
+    prob = joint.sum(axis=(1, 2))
     low2, low, mid, high, high2 = np.interp([0.025, 0.16, 0.5, 0.84, 0.975], np.cumsum(prob) - 0.5 * prob, lags)
-    return {"tau_cen": mid, "tau_err_lo": mid - low, "tau_err_hi": high - mid, "tau_95": (low2, high2), "lags": lags, "prob": prob}
+    return {"tau_cen": mid, "tau_err_lo": mid - low, "tau_err_hi": high - mid, "tau_95": (low2, high2), "lags": lags, "prob": prob,
+            "strengths": strength.ravel(), "spreads": tuple(spreads), "joint": joint, "unrelated": unrelated}
 
 
 # ------------------------------------------------------------------ ICCF

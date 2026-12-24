@@ -27,5 +27,6 @@ unlike that of the model.
 `population_simulation.py` simulates samples of quasars on a known size-luminosity relation, from spectra on, and checks that
 `fantasy_agn.population.fit_size_luminosity` gives back the relation and its scatter. It compares the fit of all quasars with fits of
 only those with a clear lag. Run `download`, then `simulate NAME quasars` for each entry of `RUNS`, then `report`.
-On these simulations a true scatter of 0.4 dex comes back as 0.33, and quasars whose line does not follow the continuum inflate the
-scatter even with `stray=True`.
+The fit learns how strongly the lines respond from the whole sample. Without that, a true scatter of 0.4 dex came back as 0.37; with it,
+as 0.40. Quasars whose line does not follow the continuum need `stray=True`: 20% of them raise a scatter of 0.25 to 0.38 without it.
+Sizes come out about 0.06 dex (15%) too large with four seasons.

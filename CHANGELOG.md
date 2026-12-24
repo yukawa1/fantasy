@@ -23,7 +23,10 @@
   the delays are exact and take about a second for 90 epochs.
 - `fa.population.fit_size_luminosity(lags, log_l, z)`: the size-luminosity relation and its scatter from many quasars at once.
   Each enters with the whole likelihood of its lag, so those without a clear lag count too. `stray=True` also fits the share of
-  quasars that do not follow the relation.
+  quasars whose line varies on its own. How strongly the lines respond is learned from the sample too, which keeps the scatter from
+  coming out too small.
+- `fa.rm.response_lag` also returns the probability over lags, strengths and spreads (`joint`) and the evidence that the line
+  does not follow the continuum (`unrelated`).
 - `benchmark/population_simulation.py`: whether that fit gives back a known relation, from simulated spectra with the noise of
   the SDSS-RM quasars, for one to seven seasons and for gas like and unlike that of the lag model.
 - `benchmark/recovery.py`: fits 96 bright SDSS quasars, adds noise and measures how well the fits recover them.
