@@ -10,4 +10,5 @@ well the noisy fits give back the bright values. Run `download`, `bright`, `sing
 (`slope`, 1 is all). `sampling` counts how often the intervals of the posterior hold the bright value.
 
 `repeat.py` does the comparison on real epochs of 12 SDSS-RM quasars, against the published Hβ light curves
-(Grier et al. 2017).
+(Grier et al. 2017). A second sample holds the 13 quasars
+whose published Hβ flux varies most, for how much of a real change comes back.
