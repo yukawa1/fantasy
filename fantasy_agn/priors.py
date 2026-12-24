@@ -343,19 +343,31 @@ class _JointPrior:
     object value of its own (``object.<name>``, fitted too): the prior acts on it, and the epochs scatter
     around it with ``scatter`` times the width of the prior.
 
+    A prior on line strengths works the same way: the object's strengths are relative to the continuum of the
+    reference epoch, and the fluxes of the epochs scatter around them. They need not follow the continuum of
+    their own epoch, because lines answer with a delay.
+
     ``calibration`` = (names of the flux scales, sigma) adds what is known about the flux calibration: each
     spectrum has its own error of ``sigma`` (a fraction). The scales are relative to the reference epoch, whose
     error they share: ``reference.calibration``, log10 of the inverse of its factor.
     """
 
-    def __init__(self, model, names, scatter, calibration=None):
-        """:param names: {parameter: its joint name in each epoch}; adds nothing yet (see ``parameters``)."""
-        self.scatter, self.blocks = float(scatter), []
-        if any(isinstance(p, StrengthPrior) for p in model.priors):
-            raise ValueError("fit_epochs does not support strength priors yet: add only priors on widths and shifts")
+    def __init__(self, model, names, scatter, calibration=None, flux=None, strength_scatter=0.6):
+        """
+        :param names: {parameter: its joint name in each epoch}; adds nothing yet (see ``parameters``).
+        :param flux: the fitted fluxes of the reference epoch, the first one.
+        """
+        self.scatter, self.blocks, self.strengths = float(scatter), [], []
+        self.strength_scatter = float(strength_scatter)
         free_root = {n: root for n, (root, _, _) in model.params._resolve().items()}
         for prior in model.priors:
             prior = prior.restricted(set(model.params.names))
+            if isinstance(prior, StrengthPrior):
+                prior = prior.restricted({n for n in prior.names if free_root[n]})
+                if prior is not None:
+                    self.strengths.append((prior, prior.scale(flux), [names[n] for n in prior.names],
+                                           names[prior.reference][0]))
+                continue
             if prior is None or not any(free_root[n] for n in prior.names):
                 continue
             own = [names[n][0] != n and free_root[n] is not None for n in prior.names]
@@ -363,12 +375,15 @@ class _JointPrior:
         self.calibration = calibration
 
     def __bool__(self):
-        return bool(self.blocks or self.calibration)
+        return bool(self.blocks or self.strengths or self.calibration)
 
     def parameters(self):
         """[(name, starting value, description)] of the object values (log10 where the prior is)."""
         out = [(f"object.{n}", m, f"{'log10 of ' if lg else ''}the object's {n}, around which the epochs scatter")
                for prior, own, _ in self.blocks for n, m, lg, o in zip(prior.names, prior.mean, prior.log, own) if o]
+        for prior, _, joint, _ in self.strengths:
+            out += [(f"object.{n}", 0.0, f"the object's {n}, around which the epochs scatter")
+                    for n, j in zip(prior.names, joint) if j[0] != n]
         if self.calibration:
             out.append(("reference.calibration", 0.0, "log10 of the flux-calibration error shared by all scales"))
         return out
@@ -388,6 +403,22 @@ class _JointPrior:
                 obj = np.array([idx[i] for i in mine])
                 for k in range(n_epochs):
                     self.items.append((k, np.array([pos[joint[i][k]] for i in mine]), prior.log[mine], W, None, obj))
+        self.linear = []                             # (epoch, matrix): rows that are linear in the parameters
+        for prior, scale, joint, reference in self.strengths:
+            own = np.array([j[0] != n for n, j in zip(prior.names, joint)])
+            obj = np.array([pos[f"object.{n}"] if o else pos[j[0]] for n, o, j in zip(prior.names, own, joint)])
+            m = len(obj)
+            M = np.zeros((m, len(joint_names)))
+            M[np.arange(m), obj] = 1.0
+            M[:, pos[reference]] -= prior.mean
+            self.linear.append((0, np.linalg.inv(np.linalg.cholesky(prior.cov)) @ M / scale))
+            mine = np.nonzero(own)[0]
+            for k in range(n_epochs if mine.size else 0):
+                M = np.zeros((mine.size, len(joint_names)))
+                M[np.arange(mine.size), [pos[joint[i][k]] for i in mine]] = 1.0
+                M[np.arange(mine.size), obj[mine]] = -1.0
+                self.linear.append((k, M / (self.strength_scatter * scale * prior.sigma[mine, None])))
+        self.linear = [(k, M, np.asarray((T.T @ M.T).T)) for k, M in self.linear]
         if self.calibration:
             scales, sigma = self.calibration
             W, common = np.array([[np.log(10) / sigma]]), np.array([pos["reference.calibration"]])
@@ -402,6 +433,10 @@ class _JointPrior:
                 if o:
                     v = full[[self._index[q] for q in j]]
                     full[self._index[f"object.{n}"]] = np.median(np.log10(np.maximum(v, 1e-6)) if lg else v)
+        for prior, _, joint, _ in self.strengths:
+            for n, j in zip(prior.names, joint):
+                if j[0] != n:
+                    full[self._index[f"object.{n}"]] = np.median(full[[self._index[q] for q in j]])
 
     def rows(self, full, weight=1.0):
         """Per epoch: (residuals, free indices, Jacobian), multiplied by ``weight``."""
@@ -418,4 +453,7 @@ class _JointPrior:
                 r, J = u - full[obj], (J - self.T[obj]).tocsr()
             cols = np.unique(J.indices)
             out.append((k, weight * (W @ r), cols, weight * (W @ J[:, cols].toarray())))
+        for k, M, J in self.linear:
+            cols = np.nonzero(np.any(J != 0, axis=0))[0]
+            out.append((k, weight * (M @ full), cols, weight * J[:, cols]))
         return out

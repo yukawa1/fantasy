@@ -333,8 +333,6 @@ def test_strength_prior_enters_every_solver(tmp_path):
     assert not any(hasattr(p, "reference") for p in m.copy().remove("continuum").priors)
     with pytest.raises(ValueError, match="amplitude"):
         _model().add_prior(fa.StrengthPrior(["broad.fwhm"], [1.], [1.]))
-    with pytest.raises(ValueError, match="strength priors"):
-        fa.fit_epochs(_epochs([4000.] * 2, 4.0), m, verbose=False)
 
 
 def test_strength_prior_holds_a_line_the_data_do_not_show():
@@ -374,3 +372,26 @@ def test_learned_strengths():
     assert p.scale(fits[0].spectrum.flux[fits[0].mask]) == pytest.approx(fits[0].model.params["continuum.amp"].value, rel=0.2)
     with pytest.raises(ValueError, match="too few"):
         fa.learn_strength_prior(fits[:5])
+
+
+def test_joint_fit_with_a_strength_prior():
+    s = _epochs([4000., 4200., 3900.], 15.0)
+    m = _model().add_prior(_strengths()).set_prior("broad.fwhm", 4000, 0.1, log=True)
+    me = fa.fit_epochs(s, m, n_jobs=1, verbose=False, calibration_sigma=0.05)
+    _gradient_is_exact(me._prob)
+    plain = fa.fit_epochs(s, _model(), n_jobs=1, verbose=False, calibration_sigma=0.05)
+    flux = lambda r: np.array([e.model.params["broad.Hb.flux"].value for e in r.epochs])
+    err = lambda r: np.array([e.params.set_index("parameter").loc["broad.Hb.flux", "error"] for e in r.epochs])
+    assert (err(me) < err(plain)).all() and np.std(flux(me)) < np.std(flux(plain))
+    assert "object.broad.Hb.flux" in set(me.shared["parameter"])
+    # on good spectra the fluxes of the epochs are those of the data
+    s = _epochs([4000.] * 4, 1.0)
+    a, b = (flux(fa.fit_epochs(s, x, n_jobs=1, verbose=False, calibration_sigma=0.01)) for x in (_model(), m))
+    assert np.allclose(a, b, rtol=0.03) and b[3] - b[0] > 0.8 * (a[3] - a[0])
+    # a looser scatter lets more of a change through
+    s = _epochs([4000.] * 4, 60.0)
+    tight, loose = (np.ptp(flux(fa.fit_epochs(s, m, n_jobs=1, verbose=False, calibration_sigma=0.01, strength_scatter=q)))
+                    for q in (0.05, 2.0))
+    assert tight < loose
+    with pytest.raises(ValueError, match="strength_scatter"):
+        fa.fit_epochs(s, m, verbose=False, strength_scatter=0)

@@ -64,6 +64,17 @@ scatter around it with ``epoch_scatter`` times the width of the prior::
 ``epoch_scatter`` is an assumption, not a fitted number. A small value suppresses real changes of the line width
 between epochs, so check that the variability you report does not depend on it.
 
+A prior on line strengths works in the same way: it acts on the strengths of the object relative to the continuum of the
+reference epoch, and the fluxes of the epochs scatter around them. They are not tied to the continuum of their own epoch.
+
+``strength_scatter`` (default 0.6) sets how far they may scatter. This matters for reverberation, because the prior damps real
+changes in noisy spectra. In simulated epochs of 24 noisy quasars with changes of up to 0.1 dex, about 90% of a change of the
+Hbeta flux came back with the default and about 70% with 0.3; with 1 a line was lost in one epoch. The value was chosen on
+these simulations, so test it on simulations of your own data where the size of the variations is the result.
+
+A prior learned from a mixed sample pulls in the extremes: in the benchmark, fits with a prior on the strengths made the
+broadest fifth of the quasars about 15% narrower in noisy spectra. Learn the prior from similar objects if you can.
+
 Flux calibration
 ================
 
@@ -73,7 +84,5 @@ by a factor of two, and every flux of that epoch with it. Give the accuracy of t
     me = fa.fit_epochs(spectra, model, calibration_sigma=0.06)    # each spectrum is calibrated to 6%
 
 The narrow lines then only correct what they measure better than that.
-
-``fa.fit_epochs`` does not support priors on line strengths yet.
 
 ``fa.robustness``, ``fa.profile_likelihood`` and ``fa.link_test`` refuse a model with priors.

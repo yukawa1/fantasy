@@ -28,8 +28,8 @@ import pandas as pd
 import fantasy_agn as fa
 
 QUASARS = "101 300 17 720 622 305 177 267 694 371 645 160".split()
-METHODS = ["as observed: one by one", "as observed: joint + prior", "S/N 4: one by one", "S/N 4: one by one + prior",
-           "S/N 4: joint + prior"]
+METHODS = ["as observed: one by one", "as observed: joint + prior", "as observed: joint + prior + strengths",
+           "S/N 4: one by one", "S/N 4: one by one + prior", "S/N 4: joint + prior", "S/N 4: joint + prior + strengths"]
 
 
 SAS = "https://dr20.sdss.org/sas/dr20/spectro/sdss/redux/v5_13_2"
@@ -116,7 +116,8 @@ def values(r):
 def fit(job):
     folder, rm = job
     file = os.path.join(folder, "fits", f"{rm}.pkl")
-    if os.path.exists(file):
+    old = read(file) if os.path.exists(file) else {}
+    if not set(METHODS) - set(old):
         return None
     warnings.simplefilter("ignore")
     try:
@@ -135,10 +136,14 @@ def fit(job):
         prior = model.copy().add_prior(fa.load_prior(os.path.expanduser("~/.fantasy_agn/benchmark/prior_0.json")))
         opt = {"verbose": False, "errors": None}
         joint = {"n_jobs": 1, "calibration_sigma": CALIBRATION, **opt}
-        fits = [[fa.fit(e, model, **opt) for e in epochs], fa.fit_epochs(epochs, prior, **joint).epochs,
-                [fa.fit(e, model, **opt) for e in low], [fa.fit(e, prior, **opt) for e in low],
-                fa.fit_epochs(low, prior, **joint).epochs]
-        store(file, {"mjd": [e.mjd for e in epochs], **{m: [values(r) for r in f] for m, f in zip(METHODS, fits)}})
+        strengths = prior.copy().add_prior(fa.load_prior(os.path.expanduser("~/.fantasy_agn/benchmark/strength_0.json")))
+        todo = dict(zip(METHODS, [
+            lambda: [fa.fit(e, model, **opt) for e in epochs], lambda: fa.fit_epochs(epochs, prior, **joint).epochs,
+            lambda: fa.fit_epochs(epochs, strengths, **joint).epochs, lambda: [fa.fit(e, model, **opt) for e in low],
+            lambda: [fa.fit(e, prior, **opt) for e in low], lambda: fa.fit_epochs(low, prior, **joint).epochs,
+            lambda: fa.fit_epochs(low, strengths, **joint).epochs]))
+        store(file, {"mjd": [e.mjd for e in epochs],
+                     **{m: old[m] if m in old else [values(r) for r in fits()] for m, fits in todo.items()}})
     except Exception as exc:
         return f"{rm}: {type(exc).__name__}: {exc}"
 

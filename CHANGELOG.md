@@ -11,7 +11,8 @@
 - `fa.fit_epochs(..., calibration_sigma=0.06)`: how well the flux calibration is known. Without it the scales come from the
   narrow lines alone, which on noisy spectra can put them off by a factor of two.
 - `fa.learn_strength_prior(results)` and `fa.StrengthPrior`: a prior on line and FeII strengths relative to the continuum. It
-  stops undetected lines from taking flux from the continuum in noisy spectra. Not in `fa.fit_epochs` yet.
+  stops undetected lines from taking flux from the continuum in noisy spectra.
+  In `fa.fit_epochs` it acts once on the object, and `strength_scatter` sets how far the fluxes of the epochs may scatter.
 - `errors="mcmc", mcmc={"sampler": "marginal"}`: a sampler that integrates the line and continuum amplitudes out and moves only
   the widths, shifts, slopes and ratios. Same posterior as the default sampler. On noisy spectra use it with a prior on the
   line strengths.

@@ -38,10 +38,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SAS = "https://data.sdss.org/sas/dr17/sdss/spectro/redux"
 SNR, N_EPOCHS, FOLDS = 4.0, 4, 5
 CALIBRATION = 0.06                                 # each epoch gets a flux-calibration error of 6%, as in SDSS
-EPOCH_METHODS = ["one by one", "one by one + prior", "joint", "joint + calibration", "joint + calibration + prior"]
+EPOCH_METHODS = ["one by one", "one by one + prior", "one by one + prior + strengths", "joint", "joint + calibration",
+                 "joint + calibration + prior", "joint + calibration + prior + strengths"]
 BROAD = ["broad", "broad2"]
 STRETCH = np.array([-0.15, -0.075, 0.0, 0.075, 0.15])   # variability: change of the broad-line widths, dex
-SCATTERS = (0.3, 1.0)                              # variability: values of epoch_scatter
+BRIGHTEN = np.array([-0.1, -0.05, 0.0, 0.05, 0.1])     # and of their flux, in an order of its own
 
 
 def sample():
@@ -93,57 +94,61 @@ def results(r):
             "R_FeII": (fe["r_feii"], fe["r_feii_err"]), "L5100": r.continuum(5100.0)}
 
 
-def with_width(r, dex):
-    """The bright fit ``r`` with its broad Balmer lines ``dex`` broader at the same flux: (model flux, FWHM)."""
+def changed(r, wider, brighter):
+    """The bright fit ``r`` with broad Balmer lines that much wider and brighter (dex): (model flux, line)."""
     new = copy.deepcopy(r)
     names = list(r.model.params.names)
     full = np.array(r.full, float)
     for c in BROAD:
-        full[names.index(f"{c}.fwhm")] *= 10 ** dex
+        full[names.index(f"{c}.fwhm")] *= 10 ** wider
+        full[names.index(f"{c}.Hb.flux")] *= 10 ** brighter
+    for c in ("broad", "broad2"):                      # the other lines keep their ratios to Hbeta
+        for k, n in enumerate(names):
+            if n.startswith(f"{c}.") and n.endswith(".flux") and n != f"{c}.Hb.flux":
+                full[k] *= 10 ** brighter
     new.full = full
     for p, v in zip(new.model.params, full):
         p.value = v
     return new.model_flux(r.spectrum.wave), new.measure("Hb", BROAD)
 
 
-def variability(r, model, with_prior, snr, i):
-    """Fits of epochs drawn from the bright fit, with known changes of the width: {method: [(true, fitted) ...]}"""
+def variability(r, models, snr, i):
+    """Fits of epochs drawn from the bright fit, with known changes: {method: [(true, fitted) FWHM and flux ...]}"""
     s, rng = r.spectrum, np.random.default_rng(5000 + i)
     epochs, truth = [], []
-    for k, dex in enumerate(rng.permutation(STRETCH)):
-        flux, m = with_width(r, dex)
+    for k, (wider, brighter) in enumerate(zip(rng.permutation(STRETCH), rng.permutation(BRIGHTEN))):
+        flux, m = changed(r, wider, brighter)
         err, f = s.err * max(snr / SNR, 1.0), np.exp(rng.normal(0, CALIBRATION))
         noise = np.where(np.isfinite(err), err, 0.0) * rng.normal(size=flux.size)
         epochs.append(s.copy(flux=(flux + noise) * f, err=err * f))
         epochs[-1].mjd = 50000.0 + k
-        truth.append(m["fwhm"])
-    opt = {"verbose": False, "errors": None}
-    fits = {"one by one": [fa.fit(e, model, **opt) for e in epochs],
-            "one by one + prior": [fa.fit(e, with_prior, **opt) for e in epochs]}
-    for sc in SCATTERS:
-        fits[f"joint + prior, scatter {sc:g}"] = fa.fit_epochs(
-            epochs, with_prior, n_jobs=1, calibration_sigma=CALIBRATION, epoch_scatter=sc, **opt).epochs
-    return {m: [(t, q.measure("Hb", BROAD)["fwhm"]) for t, q in zip(truth, f)] for m, f in fits.items()}
+        truth.append(m)
+    opt, fits = {"verbose": False, "errors": None}, {}
+    for name, model in models.items():
+        fits[f"one by one, {name}"] = [fa.fit(e, model, **opt) for e in epochs]
+        fits[f"joint, {name}"] = fa.fit_epochs(epochs, model, n_jobs=1, calibration_sigma=CALIBRATION, **opt).epochs
+    return {m: [[(t[q], fitted[q]) for q in ("fwhm", "flux")]
+                for t, fitted in zip(truth, [x.measure("Hb", BROAD) for x in f])] for m, f in fits.items()}
 
 
 def response(out, names):
-    """How much of a true change of width comes back: slope of fitted on true log FWHM, 1 is all of it."""
+    """How much of a true change of FWHM and flux comes back: slope of fitted on true logarithms, 1 is all of it."""
     have = [n for n in names if os.path.exists(path(out, "variability", f"{n}.pkl"))]
     fits = [read(path(out, "variability", f"{n}.pkl")) for n in have]
     boot = np.random.default_rng(0).integers(0, len(have), (4000, len(have)))
     rows = []
-    for m in fits[0]:
+    for q, m in [(q, m) for q in (0, 1) for m in fits[0]]:
         xy, xx, res = [], [], []
         for f in fits:
-            x, y = np.log10(np.maximum(np.nan_to_num(np.array(f[m], float), nan=1.0), 1.0)).T
+            x, y = np.log10(np.maximum(np.nan_to_num(np.array(f[m], float)[:, q], nan=1.0), 1.0)).T
             x, y = x - x.mean(), y - y.mean()
             xy.append(x @ y)
             xx.append(x @ x)
             res.append(np.mean((y - x) ** 2))
         xy, xx, res = map(np.array, (xy, xx, res))
         lo, hi = np.percentile(xy[boot].sum(1) / xx[boot].sum(1), [2.5, 97.5])
-        rows.append((m, len(have), xy.sum() / xx.sum(), lo, hi, np.sqrt(res.mean())))
-    return pd.DataFrame(rows, columns=["method", "n", "slope", "slope_low", "slope_high", "rms_dex"])
+        rows.append((("FWHM", "flux")[q], m, len(have), xy.sum() / xx.sum(), lo, hi, np.sqrt(res.mean())))
+    return pd.DataFrame(rows, columns=["quantity", "method", "n", "slope", "slope_low", "slope_high", "rms_dex"])
 
 
 QUANTITIES = ("FWHM", "sigma", "flux", "R_FeII", "L5100")
@@ -188,12 +193,13 @@ def read(file):
 def run(job):
     step, out, i, name = job
     file = path(out, step, f"{name}.pkl")
-    if os.path.exists(file):
+    if os.path.exists(file) and not (step == "epochs" and set(EPOCH_METHODS) - set(read(file))):
         return None
     warnings.simplefilter("ignore")
     try:
         s, snr = bright(out, name)
         model = fa.presets.hbeta()
+        old = read(file) if os.path.exists(file) else {}
         opt = {"verbose": False}
         if step == "bright":
             r = fa.fit(s, model, **opt)
@@ -202,7 +208,8 @@ def run(job):
         with_prior = model.copy().add_prior(fa.load_prior(path(out, f"prior_{i % FOLDS}.json")))
         with_strengths = with_prior.copy().add_prior(fa.load_prior(path(out, f"strength_{i % FOLDS}.json")))
         if step == "variability":
-            store(file, variability(read(path(out, "bright", f"{name}.pkl"))["result"], model, with_prior, snr, i))
+            store(file, variability(read(path(out, "bright", f"{name}.pkl"))["result"],
+                                    {"prior": with_prior, "prior + strengths": with_strengths}, snr, i))
         elif step == "sampling":
             lo, out_ = noisy(s, snr, i), {}
             for m, o in (("covariance", {}), ("marginal", {"errors": "mcmc", "mcmc": {"sampler": "marginal"}, "seed": i})):
@@ -223,10 +230,13 @@ def run(job):
                 c.mjd = 50000.0 + k
             joint = {"n_jobs": 1, **opt}
             known = {"calibration_sigma": CALIBRATION, **joint}
-            fits = [[fa.fit(c, model, **opt) for c in copies], [fa.fit(c, with_prior, **opt) for c in copies],
-                    fa.fit_epochs(copies, model, **joint).epochs, fa.fit_epochs(copies, model, **known).epochs,
-                    fa.fit_epochs(copies, with_prior, **known).epochs]
-            store(file, {m: [results(r) for r in f] for m, f in zip(EPOCH_METHODS, fits)})
+            single = lambda m: [fa.fit(c, m, **opt) for c in copies]
+            todo = dict(zip(EPOCH_METHODS, [
+                lambda: single(model), lambda: single(with_prior), lambda: single(with_strengths),
+                lambda: fa.fit_epochs(copies, model, **joint).epochs, lambda: fa.fit_epochs(copies, model, **known).epochs,
+                lambda: fa.fit_epochs(copies, with_prior, **known).epochs,
+                lambda: fa.fit_epochs(copies, with_strengths, **known).epochs]))
+            store(file, {m: old[m] if m in old else [results(r) for r in fits()] for m, fits in todo.items()})
     except Exception as exc:                       # reported, and counted as missing
         return f"{name}: {type(exc).__name__}: {exc}"
 

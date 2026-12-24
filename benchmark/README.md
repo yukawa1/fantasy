@@ -6,7 +6,7 @@ well the noisy fits give back the bright values. Run `download`, `bright`, `sing
 `rms_ratio` compares each method with the first one (below 1 is better), with a 95% range from a bootstrap over quasars.
 `within_1_sigma` should be 0.68. The epochs are noisy copies of one spectrum with a flux-calibration error of 6% each, so they test precision, not variability.
 
-`variability` simulates epochs whose broad lines change width by up to 0.15 dex and reports how much of the change comes back
+`variability` simulates epochs whose broad lines change width by up to 0.15 dex and flux by up to 0.1 dex, and reports how much of the change comes back
 (`slope`, 1 is all). `sampling` counts how often the intervals of the posterior hold the bright value.
 
 `repeat.py` does the comparison on real epochs of 12 SDSS-RM quasars, against the published Hβ light curves
