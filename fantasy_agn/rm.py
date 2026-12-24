@@ -32,8 +32,10 @@ Methods:
 """
 import numpy as np
 import pandas as pd
+from scipy.ndimage import gaussian_filter1d
+from scipy.stats import gamma
 
-__all__ = ("hbeta_light_curve", "iccf", "ccf_lag", "vn_lag", "zdcf", "zdcf_lag", "gp_lag", "von_neumann", "fit_drw", "overlap_weight",
+__all__ = ("hbeta_light_curve", "response_lag", "iccf", "ccf_lag", "vn_lag", "zdcf", "zdcf_lag", "gp_lag", "von_neumann", "fit_drw", "overlap_weight",
            "primary_peak", "component_reverberation", "ComponentReverberation",
            "rms_spectrum", "Reverberation")
 
@@ -42,36 +44,40 @@ G_MSUN = 1.32712440018e20        # G M_sun, m^3 s^-2
 LIGHT_DAY = 2.59020683712e13     # m
 
 
-def _amplitudes(flux, weight, columns):
-    """Weighted linear fit of ``columns`` to each row: the first two amplitudes and their errors, raised where chi2/dof > 1."""
-    out = []
+def _amplitudes(flux, weight, columns, penalty=None):
+    """
+    Weighted linear fit of ``columns`` to each row: the first two amplitudes and their errors, raised where chi2/dof > 1.
+    ``penalty``: inverse variances of the amplitudes, for those expected near zero.
+    """
+    penalty, out = np.zeros(columns.shape[1]) if penalty is None else np.asarray(penalty, float), []
     for f, w in zip(flux, weight):
         a = columns.T * w
-        cov = np.linalg.pinv(a @ columns)
+        cov = np.linalg.pinv(a @ columns + np.diag(penalty))
         p = cov @ (a @ f)
         dof = max(int((w > 0).sum()) - columns.shape[1], 1)
         out.append((p[:2], np.sqrt(np.diag(cov)[:2] * max(np.sum(w * (f - columns @ p) ** 2) / dof, 1.0))))
     return np.array(out)
 
 
-def hbeta_light_curve(epochs, calibration_sigma=0.05, iterations=3):
+def hbeta_light_curve(epochs, calibration_sigma=0.05, width_scatter=0.05, iterations=3):
     """
-    Hbeta light curve without a model of each spectrum, from profiles that are fixed in time.
+    Light curve of broad Hbeta without a model of each spectrum, from the mean spectrum of the object.
 
-    The mean spectrum of all epochs gives the profile of Hbeta and of [OIII] 4959,5007. Each epoch is fitted with these two
-    profiles and a straight continuum. The [OIII] amplitude is the flux scale of the epoch, the Hbeta amplitude over that
-    scale its line flux. On noisy spectra this is much more precise than a sum over the line, because every pixel counts by
-    its noise.
+    The mean spectrum gives the profiles of [OIII] 4959,5007 and of broad Hbeta. Each epoch is fitted with them and a straight
+    continuum. [OIII] does not change within a campaign, so its amplitude is the flux scale of the epoch. Broad Hbeta may
+    change its flux and its width: the gas that emits it responds at different delays, and the line usually gets narrower
+    when it brightens. Narrow Hbeta is taken to have the profile of [OIII] and is removed.
 
-    It needs [OIII], and it assumes that the profile of Hbeta keeps its shape and that [OIII] is constant and fully inside
-    the slit or fibre. The flux is that of the whole line, with its narrow part. For widths and for changes of the profile
-    use :func:`fantasy_agn.fit_epochs`.
+    It needs [OIII] to be constant and fully inside the slit or fibre. Changes of the profile other than its width are not
+    fitted, and Fe II and He II that vary differently from Hbeta end up in its flux.
 
     :param epochs: spectra of one object in the rest frame.
     :param calibration_sigma: how well the fluxes of the spectra are calibrated already, as a fraction (0.05: 5%). The [OIII]
         lines correct only what they measure better. None: trust [OIII] alone.
-    :returns: DataFrame with ``mjd``, ``flux``, ``flux_err``, ``scale`` and ``scale_err``. ``flux_err`` includes the error
-        of the scale, added as if independent of that of the line, which makes it up to a quarter too large in simulations;
+    :param width_scatter: how much the width is expected to change between epochs, as a fraction. 0: a rigid profile, whose
+        flux errors are too small when the real one changes.
+    :returns: DataFrame with ``mjd``, ``flux``, ``flux_err``, ``width`` (change of the width relative to the mean profile,
+        0.05: 5% broader), ``width_err``, ``scale`` and ``scale_err``. ``flux_err`` includes the error of the scale;
         calibrated spectrum = spectrum / ``scale``.
     """
     epochs = list(epochs)
@@ -81,6 +87,8 @@ def hbeta_light_curve(epochs, calibration_sigma=0.05, iterations=3):
         raise ValueError("the spectra must be in the rest frame: call to_rest_frame() first")
     if calibration_sigma is not None and not calibration_sigma > 0:
         raise ValueError("calibration_sigma must be positive, or None")
+    if not 0 <= width_scatter < 1:
+        raise ValueError("width_scatter must be at least 0 and below 1")
     grid = np.arange(4740.0, 5131.0)
     flux, weight = np.zeros((2, len(epochs), grid.size))
     for k, e in enumerate(epochs):
@@ -123,12 +131,117 @@ def hbeta_light_curve(epochs, calibration_sigma=0.05, iterations=3):
     f, w = flux / scale[:, None], weight * scale[:, None] ** 2
     total = w.sum(axis=0)
     mean = np.sum(w * f, axis=0) / np.where(total > 0, total, 1.0)
-    line = span(4780, 4940)
+    line, core = span(4780, 4940), span(4835, 4890)
     profile = np.where(line, mean - between(mean, span(4740, 4775), span(5085, 5130)), 0.0)
+    # narrow Hbeta: the profile of [OIII] 5007 at the strength that leaves the broad line smoothest
+    peak = np.interp(grid, grid * 4862.68 / 5008.24, np.where(span(4985, 5025), narrow, 0.0))
+    share = np.linspace(0, 0.3, 31)
+    rough = [np.sum(np.diff(gaussian_filter1d(profile - q * peak, 2)[core], 2) ** 2) for q in share]
+    peak = peak * share[int(np.argmin(rough))]
+    broad = np.where(line, gaussian_filter1d(profile - peak, 3), 0.0)
+    total = broad.sum()
+    if not total > 0:
+        raise ValueError("no broad Hbeta in the mean spectrum")
+    # change of the profile for a relative change of its width at constant flux
+    stretch = np.where(line, -(broad + (grid - np.sum(broad * grid) / total) * np.gradient(broad)), 0.0)
     use = span(4740, 4940) | span(5085, 5130)
-    hb = _amplitudes(f[:, use], w[:, use], np.column_stack([profile, np.ones(grid.size), x])[use])[:, :, 0] * profile.sum()
-    return pd.DataFrame({"mjd": [np.nan if e.mjd is None else e.mjd for e in epochs], "flux": hb[:, 0],
-                         "flux_err": np.hypot(hb[:, 1], hb[:, 0] * scale_err / scale), "scale": scale, "scale_err": scale_err})
+    columns = [broad, stretch, np.ones(grid.size), x] if width_scatter > 0 else [broad, np.ones(grid.size), x]
+    penalty = [0, width_scatter ** -2, 0, 0] if width_scatter > 0 else None
+    p = _amplitudes((f - peak)[:, use], w[:, use], np.column_stack(columns)[use], penalty)
+    amp, err = p[:, 0, 0], p[:, 1, 0]
+    line_flux, line_err, width, width_err = amp * total, err * total, np.zeros(len(epochs)), np.zeros(len(epochs))
+    if width_scatter > 0:
+        line_flux = line_flux + p[:, 0, 1] * stretch.sum()          # wings that leave the window
+        with np.errstate(divide="ignore", invalid="ignore"):
+            width, width_err = p[:, 0, 1] / amp, p[:, 1, 1] / np.abs(amp)
+    return pd.DataFrame({"mjd": [np.nan if e.mjd is None else e.mjd for e in epochs], "flux": line_flux,
+                         "flux_err": np.hypot(line_err, line_flux * scale_err / scale), "width": width, "width_err": width_err,
+                         "scale": scale, "scale_err": scale_err})
+
+
+def _response(mean, spread, n=16):
+    """``n`` delays of equal weight from a gamma distribution with this mean and relative width."""
+    shape = spread ** -2.0
+    return gamma.ppf((np.arange(n) + 0.5) / n, shape) * mean / shape
+
+
+def _driver_fits(t, f, e, n=3):
+    """The ``n`` best damping times of a damped random walk: (log likelihood, damping time, amplitude)."""
+    d, fits = np.abs(t[:, None] - t), []
+    for tau in np.geomspace(20, 1000, 8):
+        for sigma in np.geomspace(0.01, 0.6, 14):
+            k = np.linalg.cholesky(sigma ** 2 * np.exp(-d / tau) + np.diag(e ** 2))
+            r, o = np.linalg.solve(k, np.column_stack([f, np.ones(t.size)])).T
+            r = r - o * (o @ r) / (o @ o)
+            fits.append((-0.5 * r @ r - np.log(np.diag(k)).sum() - 0.5 * np.log(o @ o)
+                         - 0.5 * np.log(1 + (sigma / 0.3) ** 2), tau, sigma))
+    best = {}
+    for fit in sorted(fits, reverse=True):
+        best.setdefault(fit[1], fit)
+    return list(best.values())[:n]
+
+
+def response_lag(line, continuum, max_lag=150.0, spreads=(0.3, 0.6, 1.0), n_lags=45):
+    """
+    Lag of a line that responds over a range of delays, as gas spread over a broad-line region does.
+
+    The continuum is a damped random walk. The line is its average over a gamma distribution of delays, from zero up, plus a
+    constant. The methods that assume one delay (:func:`gp_lag`) give errors that are too small for such a line.
+    The result is the posterior of the mean delay, over the width of the distribution, the strength of the response, the damping time
+    and an underestimate of the line errors.
+
+    The prior on the lag is flat in log(lag + 5 days), so it favours no size. It allows no negative lags: a line that does not
+    follow the continuum gives a wide posterior, not a negative lag. Compare ``tau_err_lo`` and ``tau_err_hi`` with the lag
+    before using it. A lag that is not small against the length of the campaign cannot be measured.
+
+    :param line: (time, flux, error) of the line.
+    :param continuum: (time, flux, error) of the continuum, ideally starting ``max_lag`` before the line.
+    :param max_lag: longest mean delay, in the time unit of the light curves (observed frame).
+    :param spreads: relative widths of the distribution of delays to average over.
+    :returns: dict with ``tau_cen`` (median), ``tau_err_lo`` and ``tau_err_hi`` (68%), ``tau_95``, ``lags`` and ``prob``.
+    """
+    def ready(curve, name):
+        t, f, e = (np.asarray(a, float) for a in curve)
+        ok = np.isfinite(t) & np.isfinite(f) & np.isfinite(e) & (e > 0)
+        if ok.sum() < 5:
+            raise ValueError(f"the {name} light curve needs at least 5 points with errors")
+        o = np.argsort(t[ok], kind="stable")
+        t, f, e = t[ok][o], f[ok][o], e[ok][o]
+        return t, f / abs(np.median(f)), e / abs(np.median(f))
+
+    if not max_lag > 1:
+        raise ValueError("max_lag must be more than 1")
+    t, y, ye = ready(line, "line")
+    tc, c, ce = ready(continuum, "continuum")
+    near = np.diff(tc) <= 3
+    if near.sum() > 5:                             # errors that neighbouring nights support
+        ce = ce * max(1.0, 1.4826 * np.median(np.abs(np.diff(c) / np.hypot(ce[1:], ce[:-1]))[near]))
+    lags = np.exp(np.linspace(np.log(6.0), np.log(max_lag + 5.0), n_lags)) - 5.0
+    strength, extra = np.geomspace(0.1, 3, 24)[:, None, None], np.array([1.0, 1.4, 2.0])[None, :, None]
+    apart, to_cont = t[:, None] - t, t[:, None] - tc
+    logp = []
+    for base, tau, sigma in _driver_fits(tc, c, ce):
+        inv = np.linalg.inv(sigma ** 2 * np.exp(-np.abs(tc[:, None] - tc) / tau) + np.diag(ce ** 2))
+        one = inv.sum(axis=1)
+        known = inv @ (c - (one @ c) / one.sum())
+        for spread in spreads:
+            for k, mean in enumerate(lags):
+                d = _response(mean, spread)
+                cross = sigma ** 2 * np.exp(-np.abs(to_cont[:, :, None] - d) / tau).mean(axis=-1)
+                own = sigma ** 2 * np.exp(-np.abs(apart[:, :, None] - (d[:, None] - d).ravel()) / tau).mean(axis=-1)
+                # in units of the line errors, with the covariance diagonal
+                w, q = np.linalg.eigh((own - cross @ inv @ cross.T) / ye[:, None] / ye)
+                data, pred, const = (q.T @ (v / ye) for v in (y, cross @ known, np.ones(t.size)))
+                iv = 1 / (strength ** 2 * np.maximum(w, 0) + extra ** 2)
+                r = data - strength * pred
+                hh, hr = (iv * const ** 2).sum(axis=-1), (iv * const * r).sum(axis=-1)
+                ll = 0.5 * (np.log(iv).sum(axis=-1) - (iv * r * r).sum(axis=-1) + hr ** 2 / hh - np.log(hh)) - np.log(extra[..., 0])
+                logp.append((k, base + np.logaddexp.reduce(ll, axis=None)))
+    k, logp = np.array([a for a, _ in logp]), np.array([b for _, b in logp])
+    prob = np.bincount(k, np.exp(logp - logp.max()), minlength=n_lags)
+    prob /= prob.sum()
+    low2, low, mid, high, high2 = np.interp([0.025, 0.16, 0.5, 0.84, 0.975], np.cumsum(prob) - 0.5 * prob, lags)
+    return {"tau_cen": mid, "tau_err_lo": mid - low, "tau_err_hi": high - mid, "tau_95": (low2, high2), "lags": lags, "prob": prob}
 
 
 # ------------------------------------------------------------------ ICCF
