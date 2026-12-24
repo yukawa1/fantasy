@@ -26,6 +26,17 @@ data removed: near 0 the value is that of the prior, not a measurement of this o
 A learned prior describes the sample it came from. An unusual object (double-peaked or very narrow lines) is
 pulled towards that sample, so compare with a fit without the prior before you report it as ordinary.
 
+Sampling
+========
+
+On noisy spectra the covariance errors are too small. ``errors="mcmc"`` samples the full posterior; for models with
+many lines and FeII groups use the sampler that integrates the amplitudes out::
+
+    r = fa.fit(spec, model, errors="mcmc", mcmc={"sampler": "marginal"})
+    r.mcmc_info["converged"]
+
+It takes a few minutes per spectrum. If it has not converged, raise ``thin`` (default 20) and ``n_warmup`` (4000).
+
 Several epochs
 ==============
 

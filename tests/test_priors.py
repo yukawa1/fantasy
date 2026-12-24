@@ -221,3 +221,74 @@ def test_a_width_resting_on_its_limit_has_no_error():
     m.fix("broad.fwhm", 6000)                               # fixed by the user: an error near zero is right
     h = fa.fit(s, m, verbose=False).measure("Hb", ["broad"])
     assert h["at_limit"] == [] and h["fwhm_err"] < 0.1
+
+
+def test_cut_gaussian_is_unbiased():
+    from fantasy_agn.marginal import cut_gaussian
+    rng = np.random.default_rng(0)
+    M = rng.normal(size=(6, 3))
+    G = M.T @ M
+    mu, lb, ub = np.array([0.3, -0.5, 0.4]), np.zeros(3), np.array([np.inf, np.inf, 1.0])
+    x = rng.multivariate_normal(mu, np.linalg.inv(G), 400000)
+    inside = np.all((x > lb) & (x < ub), axis=1)
+    d, logw = cut_gaussian(mu, np.linalg.cholesky(G), lb, ub, rng.normal(size=(100000, 3)))
+    p = np.exp(logw)
+    assert p.mean() == pytest.approx(inside.mean(), rel=0.03)
+    assert np.allclose(p @ d / p.sum(), x[inside].mean(axis=0), atol=0.02)
+    assert d.min() >= 0 and d[:, 2].max() <= 1
+    # far outside the box the draws follow the exponential tail
+    d, logw = cut_gaussian(np.array([-40.]), np.eye(1), np.zeros(1), np.array([np.inf]), rng.normal(size=(50000, 1)))
+    assert d.mean() == pytest.approx(1 / 40, rel=0.03) and np.ptp(logw) == 0
+
+
+def test_log_density_of_a_log_prior():
+    from fantasy_agn.fitting import Problem
+    m = _model().set_prior("broad.fwhm", 4000, 0.2, log=True)
+    s = _spectrum()
+    prob = Problem(m, s.wave, s.flux, s.err, s.context)
+    t = prob.theta_from_model()
+    k = [p.name for p in prob.free].index("broad.fwhm")
+    v = np.linspace(1500, 11000, 4000)
+    lp = np.array([prob.prior.log_density(np.r_[t[:k], q, t[k + 1:]]) for q in v])
+    p = np.exp(lp - lp.max())
+    assert v[np.searchsorted(np.cumsum(p) / p.sum(), 0.5)] == pytest.approx(4000, rel=0.01)     # the median
+    g, h = prob.prior.log_density(t, gradient=True)[1], 1e-2
+    a, b = t.copy(), t.copy()
+    a[k] += h
+    b[k] -= h
+    assert g[k] == pytest.approx((prob.prior.log_density(a) - prob.prior.log_density(b)) / (2 * h), rel=1e-4)
+
+
+def test_marginal_sampler_is_exact_for_correlated_parameters_at_a_limit():
+    """Two correlated parameters cut at a limit: reflecting proposals there would shift the one that is not cut."""
+    from types import SimpleNamespace
+    from fantasy_agn.marginal import _chain
+    cov = np.array([[1.0, 0.9], [0.9, 1.0]])
+    P = np.linalg.inv(cov)
+
+    class Target:
+        N, lin, theta = np.array([0, 1]), np.array([2]), np.zeros(3)
+        prob = SimpleNamespace(lb=np.array([0., -50., 0.]), ub=np.array([50., 50., 9.]),
+                               free=[SimpleNamespace(name=n) for n in ("a.x", "b.y", "a.amp")])
+
+        def __call__(self, u, w):
+            return -0.5 * u @ P @ u, np.ones((len(w), 1)), np.zeros(len(w))
+
+    draws = np.concatenate([_chain((Target(), cov, 2000, 8000, 5, 1, k))[0] for k in range(4)])
+    # x is half-normal: mean sqrt(2 / pi); y follows it with slope 0.9
+    assert draws[:, 0].mean() == pytest.approx(np.sqrt(2 / np.pi), abs=0.025)
+    assert draws[:, 1].mean() == pytest.approx(0.9 * np.sqrt(2 / np.pi), abs=0.03)
+
+
+def test_marginal_sampler_gives_the_posterior_of_hmc():
+    m = _model().set_prior("broad.fwhm", 5000, 0.1, log=True)
+    s = _spectrum(noise=20.0)
+    a = fa.fit(s, m, errors="mcmc", seed=1, n_jobs=1, mcmc={"n_samples": 1500}, verbose=False)
+    b = fa.fit(s, m, errors="mcmc", seed=1, n_jobs=1, mcmc={"sampler": "marginal", "n_samples": 1000}, verbose=False)
+    assert a.mcmc_info["converged"] and b.mcmc_info["converged"]
+    for i, p in enumerate(b.model.params):
+        if p.free:
+            qa, qb = (np.percentile(r.samples[:, i], [16, 50, 84]) for r in (a, b))
+            assert np.allclose(qa, qb, atol=0.2 * a.samples[:, i].std()), p.name
+    with pytest.raises(ValueError, match="sampler"):
+        fa.fit(s, m, errors="mcmc", mcmc={"sampler": "gibbs"}, verbose=False)

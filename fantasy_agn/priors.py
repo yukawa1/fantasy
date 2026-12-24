@@ -183,6 +183,23 @@ class _PriorTerm:
         r = np.concatenate(r)
         return (r if shift is None else r + shift), np.vstack(J)
 
+    def log_density(self, theta, gradient=False):
+        """
+        Log of the prior density per unit of the free parameters, for the samplers. A prior on log10(v) is a
+        density in log10(v): per unit of v it is divided by v, or the samples would lean to large values.
+        """
+        r, J = self.rows(theta)
+        full = self.T @ theta + self.c
+        lp, grad, seen = -0.5 * float(r @ r), -J.T @ r, set()
+        for idx, _, log, _ in self.blocks:
+            for i in idx[log]:
+                root = tuple(np.nonzero(self.T[i])[0])       # parameters tied to one another count once
+                if root and root not in seen:
+                    seen.add(root)
+                    v = max(full[i], 1e-6)
+                    lp, grad = lp - np.log(v), grad - self.T[i] / v
+        return (lp, grad) if gradient else lp
+
     def start(self, theta, free, lb, ub):
         """``theta`` with the parameters that have a prior moved to its centre."""
         out = theta.copy()

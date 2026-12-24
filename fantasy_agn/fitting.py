@@ -1082,8 +1082,8 @@ class _Posterior:
         r = (f - self.prob.y) / self.prob.err
         lp, grad = -0.5 * float(r @ r) / self.scale, -((J / self.prob.err[:, None]).T @ r) / self.scale
         if self.prob.prior:
-            rp, Jp = self.prob.prior.rows(t)
-            lp, grad = lp - 0.5 * float(rp @ rp), grad - Jp.T @ rp
+            p, g = self.prob.prior.log_density(t, gradient=True)
+            lp, grad = lp + p, grad + g
         return lp, grad
 
 
@@ -1105,8 +1105,8 @@ def _sampler_cov(prob, theta, scale):
     return cov * np.outer(shrink, shrink)
 
 
-def _mcmc(prob, theta, scale, seed, n_jobs=None, n_chains=4, n_warmup=300, n_samples=600, trajectory=None,
-          retry=True, max_leap_warmup=None):
+def _mcmc(prob, theta, scale, seed, n_jobs=None, n_chains=4, n_warmup=None, n_samples=600, trajectory=None,
+          retry=True, max_leap_warmup=None, sampler="hmc", **options):
     """
     Posterior samples by Hamiltonian Monte Carlo (see fantasy_agn.sampling),
     preconditioned with the fit covariance. All free parameters are sampled,
@@ -1117,7 +1117,14 @@ def _mcmc(prob, theta, scale, seed, n_jobs=None, n_chains=4, n_warmup=300, n_sam
     warm-up and twice the trajectory length (``retry=False`` to skip): on hard blends of SDSS quasars the
     default settings converged in 6 of 14 runs and the longer ones in 6 of 7, while easy posteriors keep the
     cheaper default. ``info["attempts"]`` says how many runs were needed.
+
+    ``sampler="marginal"`` integrates the amplitudes out and moves only the other parameters (see
+    fantasy_agn.marginal, also for its ``options``); the posterior is the same.
     """
+    if sampler not in ("hmc", "marginal"):
+        raise ValueError("mcmc: sampler must be 'hmc' or 'marginal'")
+    if options and sampler == "hmc":
+        raise TypeError(f"unknown mcmc options: {', '.join(options)}")
     from .sampling import hmc, DEFAULT_TRAJECTORY
     if n_jobs is None:                     # all cores, but not inside a worker process
         n_jobs = 1 if multiprocessing.parent_process() is not None else -1
@@ -1125,6 +1132,15 @@ def _mcmc(prob, theta, scale, seed, n_jobs=None, n_chains=4, n_warmup=300, n_sam
     prob._cache = {}
     start = _interior(theta, prob.lb, prob.ub, prob.linear)
     cov = _sampler_cov(prob, start, scale)
+    if sampler == "marginal":
+        from .marginal import sample
+        draws, info = sample(prob, start, cov, scale, n_chains=n_chains, n_samples=n_samples, seed=seed, n_jobs=n_jobs,
+                             **({} if n_warmup is None else {"n_warmup": n_warmup}), **options)
+        if not info["converged"]:
+            warnings.warn(f"the marginal sampler has not converged: R-hat {info['r_hat']:.3f}, effective sample size "
+                          f"{info['ess']:.0f}; increase mcmc={{'n_warmup': ..., 'thin': ...}}")
+        return np.array([prob.full(t) for t in draws]), info
+    n_warmup = 300 if n_warmup is None else n_warmup
     traj = DEFAULT_TRAJECTORY if trajectory is None else float(trajectory)
     plans = [(n_warmup, traj)] + ([(3 * n_warmup, 2 * traj)] if retry and trajectory is None else [])
     for attempt, (warm, tr) in enumerate(plans, 1):

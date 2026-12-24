@@ -9,12 +9,15 @@ measures stability against noise and the size of the error bars, not physical tr
     python benchmark/recovery.py bright              # fits of the bright spectra
     python benchmark/recovery.py single              # noisy copies: without and with a learned prior
     python benchmark/recovery.py epochs [--n 24]     # 4 noisy copies as epochs: separate and joint fits
+    python benchmark/recovery.py variability [--n 24]  # simulated epochs whose broad lines change width
+    python benchmark/recovery.py sampling [--n 32]     # noisy copies with a prior: full posteriors (marginal sampler)
     python benchmark/recovery.py report
 
 The prior of each quasar is learned from the other folds only (5-fold), never from the quasar itself.
 Finished fits are kept in the output folder (--out), so a step can be stopped and started again.
 """
 import argparse
+import copy
 import os
 
 for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
@@ -37,6 +40,8 @@ SNR, N_EPOCHS, FOLDS = 4.0, 4, 5
 CALIBRATION = 0.06                                 # each epoch gets a flux-calibration error of 6%, as in SDSS
 EPOCH_METHODS = ["one by one", "one by one + prior", "joint", "joint + calibration", "joint + calibration + prior"]
 BROAD = ["broad", "broad2"]
+STRETCH = np.array([-0.15, -0.075, 0.0, 0.075, 0.15])   # variability: change of the broad-line widths, dex
+SCATTERS = (0.3, 1.0)                              # variability: values of epoch_scatter
 
 
 def sample():
@@ -88,6 +93,86 @@ def results(r):
             "R_FeII": (fe["r_feii"], fe["r_feii_err"]), "L5100": r.continuum(5100.0)}
 
 
+def with_width(r, dex):
+    """The bright fit ``r`` with its broad Balmer lines ``dex`` broader at the same flux: (model flux, FWHM)."""
+    new = copy.deepcopy(r)
+    names = list(r.model.params.names)
+    full = np.array(r.full, float)
+    for c in BROAD:
+        full[names.index(f"{c}.fwhm")] *= 10 ** dex
+    new.full = full
+    for p, v in zip(new.model.params, full):
+        p.value = v
+    return new.model_flux(r.spectrum.wave), new.measure("Hb", BROAD)
+
+
+def variability(r, model, with_prior, snr, i):
+    """Fits of epochs drawn from the bright fit, with known changes of the width: {method: [(true, fitted) ...]}"""
+    s, rng = r.spectrum, np.random.default_rng(5000 + i)
+    epochs, truth = [], []
+    for k, dex in enumerate(rng.permutation(STRETCH)):
+        flux, m = with_width(r, dex)
+        err, f = s.err * max(snr / SNR, 1.0), np.exp(rng.normal(0, CALIBRATION))
+        noise = np.where(np.isfinite(err), err, 0.0) * rng.normal(size=flux.size)
+        epochs.append(s.copy(flux=(flux + noise) * f, err=err * f))
+        epochs[-1].mjd = 50000.0 + k
+        truth.append(m["fwhm"])
+    opt = {"verbose": False, "errors": None}
+    fits = {"one by one": [fa.fit(e, model, **opt) for e in epochs],
+            "one by one + prior": [fa.fit(e, with_prior, **opt) for e in epochs]}
+    for sc in SCATTERS:
+        fits[f"joint + prior, scatter {sc:g}"] = fa.fit_epochs(
+            epochs, with_prior, n_jobs=1, calibration_sigma=CALIBRATION, epoch_scatter=sc, **opt).epochs
+    return {m: [(t, q.measure("Hb", BROAD)["fwhm"]) for t, q in zip(truth, f)] for m, f in fits.items()}
+
+
+def response(out, names):
+    """How much of a true change of width comes back: slope of fitted on true log FWHM, 1 is all of it."""
+    have = [n for n in names if os.path.exists(path(out, "variability", f"{n}.pkl"))]
+    fits = [read(path(out, "variability", f"{n}.pkl")) for n in have]
+    boot = np.random.default_rng(0).integers(0, len(have), (4000, len(have)))
+    rows = []
+    for m in fits[0]:
+        xy, xx, res = [], [], []
+        for f in fits:
+            x, y = np.log10(np.maximum(np.nan_to_num(np.array(f[m], float), nan=1.0), 1.0)).T
+            x, y = x - x.mean(), y - y.mean()
+            xy.append(x @ y)
+            xx.append(x @ x)
+            res.append(np.mean((y - x) ** 2))
+        xy, xx, res = map(np.array, (xy, xx, res))
+        lo, hi = np.percentile(xy[boot].sum(1) / xx[boot].sum(1), [2.5, 97.5])
+        rows.append((m, len(have), xy.sum() / xx.sum(), lo, hi, np.sqrt(res.mean())))
+    return pd.DataFrame(rows, columns=["method", "n", "slope", "slope_low", "slope_high", "rms_dex"])
+
+
+QUANTITIES = ("FWHM", "sigma", "flux", "R_FeII", "L5100")
+
+
+def intervals(r, full):
+    """The quantities of :func:`results` for one draw of the parameters."""
+    one = copy.copy(r)
+    one.full, one.samples, one.cov, one.error_method = full, None, None, None
+    h = one.measure("Hb", BROAD)
+    return [h["fwhm"], h["sigma"], h["flux"], one.feii()["r_feii"], one.continuum(5100.0)[0]]
+
+
+def coverage(out, names):
+    """How often the 68% and 95% intervals of the posterior hold the value of the bright spectrum."""
+    have = [n for n in names if os.path.exists(path(out, "sampling", f"{n}.pkl"))]
+    fits = [read(path(out, "sampling", f"{n}.pkl")) for n in have]
+    truth = np.array([[read(path(out, "bright", f"{n}.pkl"))["values"][q][0] for q in QUANTITIES] for n in have])
+    p = np.array([f["percentiles"] for f in fits])
+    cov = np.array([[f["covariance"][q] for q in QUANTITIES] for f in fits], float)
+    inside = np.nan_to_num(np.abs(cov[:, :, 0] - truth) / cov[:, :, 1], nan=np.inf) < 1
+    info = [f["info"] for f in fits]
+    print(f"converged: {sum(i['converged'] for i in info)} of {len(info)}, median R-hat "
+          f"{np.median([i['r_hat'] for i in info]):.3f}")
+    return pd.DataFrame({"quantity": QUANTITIES, "n": len(have), "covariance_68": inside.mean(0),
+                         "posterior_68": ((p[:, 1] <= truth) & (truth <= p[:, 3])).mean(0),
+                         "posterior_95": ((p[:, 0] <= truth) & (truth <= p[:, 4])).mean(0)})
+
+
 def store(file, obj):
     with open(file + ".part", "wb") as fh:
         pickle.dump(obj, fh)
@@ -114,7 +199,17 @@ def run(job):
             store(file, {"values": results(r), "result": r})
             return None
         with_prior = model.copy().add_prior(fa.load_prior(path(out, f"prior_{i % FOLDS}.json")))
-        if step == "single":
+        if step == "variability":
+            store(file, variability(read(path(out, "bright", f"{name}.pkl"))["result"], model, with_prior, snr, i))
+        elif step == "sampling":
+            lo, out_ = noisy(s, snr, i), {}
+            for m, o in (("covariance", {}), ("marginal", {"errors": "mcmc", "mcmc": {"sampler": "marginal"}, "seed": i})):
+                f = fa.fit(lo, with_prior, n_jobs=1, **o, **opt)
+                out_[m] = results(f)
+            draws = np.array([intervals(f, x) for x in f.samples[::4]])
+            out_["percentiles"] = np.nanpercentile(draws, [2.5, 16, 50, 84, 97.5], axis=0)
+            store(file, {**out_, "info": f.mcmc_info})
+        elif step == "single":
             lo = noisy(s, snr, i)
             store(file, {"flat": results(fa.fit(lo, model, **opt)), "prior": results(fa.fit(lo, with_prior, **opt))})
         else:
@@ -173,7 +268,7 @@ def compare(out, names, step, methods):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("step", choices=["download", "bright", "single", "epochs", "report"])
+    ap.add_argument("step", choices=["download", "bright", "single", "epochs", "variability", "sampling", "report"])
     ap.add_argument("--out", default="~/.fantasy_agn/benchmark")
     ap.add_argument("--n", type=int, default=None, help="only the first N quasars")
     ap.add_argument("--jobs", type=int, default=os.cpu_count())
@@ -185,13 +280,19 @@ def main():
             if os.path.isdir(path(out, step)) and os.listdir(path(out, step)):
                 print(f"\n## {step}\n")
                 print(compare(out, names, step, methods).round(3).to_string(index=False))
+        if os.path.isdir(path(out, "variability")) and os.listdir(path(out, "variability")):
+            print("\n## variability\n")
+            print(response(out, names).round(3).to_string(index=False))
+        if os.path.isdir(path(out, "sampling")) and os.listdir(path(out, "sampling")):
+            print("\n## sampling\n")
+            print(coverage(out, names).round(3).to_string(index=False))
         return
     todo = list(enumerate(names))[:a.n]
     if a.step == "download":
         with ThreadPoolExecutor(8) as ex:
             errors = [e for e in ex.map(fetch, [(out, n) for _, n in todo]) if e]
     else:
-        if a.step in ("single", "epochs"):
+        if a.step in ("single", "epochs", "variability", "sampling"):
             learn(out, names)
         with ProcessPoolExecutor(a.jobs) as ex:
             errors = [e for e in ex.map(run, [(a.step, out, i, n) for i, n in todo]) if e]

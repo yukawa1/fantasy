@@ -10,7 +10,10 @@
 - `fa.fit_epochs` applies a prior once to the object; the epochs scatter around the object's value (`epoch_scatter`).
 - `fa.fit_epochs(..., calibration_sigma=0.06)`: how well the flux calibration is known. Without it the scales come from the
   narrow lines alone, which on noisy spectra can put them off by a factor of two.
+- `errors="mcmc", mcmc={"sampler": "marginal"}`: a sampler that integrates the line and continuum amplitudes out and moves only
+  the widths, shifts, slopes and ratios. Same posterior as the default sampler, for models with many amplitudes near zero.
 - `benchmark/recovery.py`: fits 96 bright SDSS quasars, adds noise and measures how well the fits recover them.
+- `benchmark/repeat.py`: the same on real repeat spectra of SDSS-RM quasars, against their published light curves.
 
 ### Fixed
 
