@@ -29,13 +29,20 @@ pulled towards that sample, so compare with a fit without the prior before you r
 Sampling
 ========
 
-On noisy spectra the covariance errors are too small. ``errors="mcmc"`` samples the full posterior; for models with
-many lines and FeII groups use the sampler that integrates the amplitudes out::
+``errors="mcmc"`` samples the full posterior. For models with many lines and FeII groups there is a sampler that
+integrates the amplitudes out::
 
     r = fa.fit(spec, model, errors="mcmc", mcmc={"sampler": "marginal"})
     r.mcmc_info["converged"]
 
 It takes a few minutes per spectrum. If it has not converged, raise ``thin`` (default 20) and ``n_warmup`` (4000).
+
+.. warning::
+
+   Do not use the posterior of a noisy spectrum for luminosities and fluxes yet, with either sampler. Every amplitude has
+   a flat prior from zero upwards, so each line or FeII group that is not detected still takes a little flux, and with
+   twenty of them the continuum comes out too low and the lines too strong. At a signal-to-noise ratio of 4 the median L5100
+   of the benchmark quasars is 26% too low, outside the 95% interval in 29 of 31 cases. Priors on amplitudes are needed to cure this.
 
 Several epochs
 ==============
