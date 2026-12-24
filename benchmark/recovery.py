@@ -8,7 +8,7 @@ measures stability against noise and the size of the error bars, not physical tr
     python benchmark/recovery.py download            # 96 spectra, about 20 MB
     python benchmark/recovery.py bright              # fits of the bright spectra
     python benchmark/recovery.py single              # noisy copies: without and with a learned prior
-    python benchmark/recovery.py epochs [--n 24]     # 4 noisy copies as epochs: one by one, joint, joint + prior
+    python benchmark/recovery.py epochs [--n 24]     # 4 noisy copies as epochs: separate and joint fits
     python benchmark/recovery.py report
 
 The prior of each quasar is learned from the other folds only (5-fold), never from the quasar itself.
@@ -34,6 +34,8 @@ import fantasy_agn as fa
 HERE = os.path.dirname(os.path.abspath(__file__))
 SAS = "https://data.sdss.org/sas/dr17/sdss/spectro/redux"
 SNR, N_EPOCHS, FOLDS = 4.0, 4, 5
+CALIBRATION = 0.06                                 # each epoch gets a flux-calibration error of 6%, as in SDSS
+EPOCH_METHODS = ["one by one", "one by one + prior", "joint", "joint + calibration", "joint + calibration + prior"]
 BROAD = ["broad", "broad2"]
 
 
@@ -117,12 +119,16 @@ def run(job):
             store(file, {"flat": results(fa.fit(lo, model, **opt)), "prior": results(fa.fit(lo, with_prior, **opt))})
         else:
             copies = [noisy(s, snr, 1000 * (k + 1) + i) for k in range(N_EPOCHS)]
+            factors = np.exp(np.random.default_rng(i).normal(0, CALIBRATION, N_EPOCHS))
+            copies = [c.copy(flux=c.flux * f, err=c.err * f) for c, f in zip(copies, factors)]
             for k, c in enumerate(copies):
                 c.mjd = 50000.0 + k
-            each = lambda fits: [results(r) for r in fits]
-            store(file, {"one by one": each([fa.fit(c, model, **opt) for c in copies]),
-                         "joint": each(fa.fit_epochs(copies, model, n_jobs=1, **opt).epochs),
-                         "joint + prior": each(fa.fit_epochs(copies, with_prior, n_jobs=1, **opt).epochs)})
+            joint = {"n_jobs": 1, **opt}
+            known = {"calibration_sigma": CALIBRATION, **joint}
+            fits = [[fa.fit(c, model, **opt) for c in copies], [fa.fit(c, with_prior, **opt) for c in copies],
+                    fa.fit_epochs(copies, model, **joint).epochs, fa.fit_epochs(copies, model, **known).epochs,
+                    fa.fit_epochs(copies, with_prior, **known).epochs]
+            store(file, {m: [results(r) for r in f] for m, f in zip(EPOCH_METHODS, fits)})
     except Exception as exc:                       # reported, and counted as missing
         return f"{name}: {type(exc).__name__}: {exc}"
 
@@ -149,8 +155,9 @@ def compare(out, names, step, methods):
                 got = f[m] if isinstance(f[m], list) else [f[m]]
                 v = np.array([g[q] for g in got], float)
                 d = np.clip(np.log10(np.maximum(v[:, 0], 1e-3) / max(t[q][0], 1e-3)), -1, 1)
-                sq.append(np.nanmean(d ** 2))
-                med.append(np.nanmedian(d))
+                d = np.nan_to_num(d, nan=1.0)      # a line that was not found counts as the largest error
+                sq.append(np.mean(d ** 2))
+                med.append(np.median(d))
                 with np.errstate(divide="ignore", invalid="ignore"):
                     # an undefined error does not cover anything
                     z.append(np.mean(np.nan_to_num(np.abs(v[:, 0] - t[q][0]) / v[:, 1], nan=np.inf) < 1))
@@ -174,7 +181,7 @@ def main():
     out, names = os.path.expanduser(a.out), sample()
     os.makedirs(path(out, "spectra" if a.step in ("download", "report") else a.step), exist_ok=True)
     if a.step == "report":
-        for step, methods in (("single", ["flat", "prior"]), ("epochs", ["one by one", "joint", "joint + prior"])):
+        for step, methods in (("single", ["flat", "prior"]), ("epochs", EPOCH_METHODS)):
             if os.path.isdir(path(out, step)) and os.listdir(path(out, step)):
                 print(f"\n## {step}\n")
                 print(compare(out, names, step, methods).round(3).to_string(index=False))

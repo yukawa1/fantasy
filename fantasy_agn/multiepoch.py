@@ -57,7 +57,7 @@ def _legendre_basis(x, wave_range, degree):
 class _JointProblem:
     def __init__(self, model, spectra, masks, shared, intercalibrate, calibration_degree=0, wave_range=None,
                  epoch_scaled=(), calibration_limit=0.3, calibration_groups=None, offset_limit=0.0,
-                 broadening_limit=0.0, epoch_scatter=0.3):
+                 broadening_limit=0.0, epoch_scatter=0.3, calibration_sigma=None):
         self.model = model
         self.n = len(spectra)
         self.data = [(s.wave[m], s.flux[m], s.err[m], s.context) for s, m in zip(spectra, masks)]
@@ -88,6 +88,8 @@ class _JointProblem:
                 joint[names[p.name][k]].tie = (names[target][k], factor, offset)
         self.scale_names = []
         self.scale_guess = _level_ratios(self.data) if intercalibrate else None
+        if intercalibrate and calibration_sigma:       # the spectra are calibrated: the scales are near 1
+            self.scale_guess = np.ones(self.n)
         if intercalibrate:
             for k in range(self.n):
                 # limits around the flux-level ratio: uncalibrated spectra (e.g. OzDES,
@@ -186,8 +188,9 @@ class _JointProblem:
                             joint[f"cal{j}@{k}"].tie = (f"cal{j}@{lead}", 1.0, 0.0)
         # priors: on the object, with the epochs scattering around it (fantasy_agn.priors._JointPrior)
         self.prior, self.prior_scale = None, 1.0
-        if getattr(model, "priors", None):
-            self.prior = _JointPrior(model, names, epoch_scatter)
+        known = (self.scale_names, float(calibration_sigma)) if intercalibrate and calibration_sigma else None
+        if getattr(model, "priors", None) or known:
+            self.prior = _JointPrior(model, names, epoch_scatter, known)
             for name, value, text in self.prior.parameters():
                 joint.add(Parameter(name, value, description=text))
         self.joint = joint
@@ -440,7 +443,8 @@ class _JointProblem:
 def fit_epochs(spectra, model, shared=None, intercalibrate=True, wave_range=None,
                errors="covariance", scale_errors=True, reference="snr", calibration_degree=0,
                epoch_scaled=(), rescale_errors=False, calibration_limit=0.3, calibration_groups=None,
-               wavelength_offsets=False, epoch_broadening=False, epoch_scatter=0.3, n_jobs=-1, verbose=True):
+               wavelength_offsets=False, epoch_broadening=False, epoch_scatter=0.3,
+               calibration_sigma=None, n_jobs=-1, verbose=True):
     """
     Fit several epochs of one object jointly.
 
@@ -500,6 +504,11 @@ def fit_epochs(spectra, model, shared=None, intercalibrate=True, wave_range=None
         prior of 0.2 dex, 0.06 dex between epochs). It is an assumption, not a fit: check that the
         variability you report does not depend on it. The object's values are ``object.*`` in
         ``result.shared``, as log10 for priors on the logarithm.
+    :param calibration_sigma: with ``intercalibrate``, how well the flux calibration of each spectrum is
+        known beforehand, as a fraction (0.06: 6%, 1 sigma). Without it a scale comes from the narrow lines
+        alone, and on noisy spectra it can be wrong by a factor of two, which moves every flux of the epoch.
+        With it the narrow lines only correct what they measure better than that. None: not known, for
+        spectra in counts or through slits with unknown losses.
     :param wave_range: fitted window (default: the model's).
     :param errors: 'covariance' or None.
     :param scale_errors: inflate errors by sqrt(reduced chi2) if > 1.
@@ -512,6 +521,8 @@ def fit_epochs(spectra, model, shared=None, intercalibrate=True, wave_range=None
         raise ValueError("multi-epoch errors must be 'covariance' or None")
     if not epoch_scatter > 0:
         raise ValueError("epoch_scatter must be positive (share a parameter to keep it constant)")
+    if calibration_sigma is not None and not (calibration_sigma > 0 and intercalibrate):
+        raise ValueError("calibration_sigma must be positive, and needs intercalibrate=True")
     model = model.copy()
     if shared is None:
         shared = ("narrow.*",) + tuple(f"{c.name}.*" for c in model.components if c.kind == "host")
@@ -571,12 +582,15 @@ def fit_epochs(spectra, model, shared=None, intercalibrate=True, wave_range=None
     prob = _JointProblem(model, spectra, masks, shared, intercalibrate, calibration_degree, wave_range,
                          epoch_scaled=epoch_scaled, calibration_limit=calibration_limit,
                          calibration_groups=groups, offset_limit=offset_limit,
-                         broadening_limit=broadening_limit, epoch_scatter=epoch_scatter)
+                         broadening_limit=broadening_limit, epoch_scatter=epoch_scatter,
+                         calibration_sigma=calibration_sigma)
 
     full0 = np.zeros(len(prob.c))
     per_epoch = np.array([r.full for r in singles])
     ref = per_epoch[0]
-    if intercalibrate:
+    if intercalibrate and calibration_sigma:
+        full0[prob.scale_index] = 1.0
+    elif intercalibrate:
         # Starting scale: median ratio of the shared amplitudes to the first epoch.
         lin = [i for i, p in enumerate(model.params) if p.linear and
                _is_shared(p.name, shared) and ref[i] > 0]
@@ -729,7 +743,8 @@ def fit_epochs(spectra, model, shared=None, intercalibrate=True, wave_range=None
                       "calibration_degree": int(calibration_degree or 0), "epoch_scaled": tuple(epoch_scaled),
                       "rescale_errors": bool(rescale_errors), "calibration_limit": calibration_limit,
                       "calibration_groups": calibration_groups, "wavelength_offsets": offset_limit or False,
-                      "epoch_broadening": broadening_limit or False, "epoch_scatter": epoch_scatter}
+                      "epoch_broadening": broadening_limit or False, "epoch_scatter": epoch_scatter,
+                      "calibration_sigma": calibration_sigma}
     if intercalibrate:
         errs = [e.scale_err for k, e in enumerate(in_order) if k != result.reference and np.isfinite(e.scale_err)]
         result.calibration_error = float(np.median(errs)) if errs else np.nan
@@ -737,8 +752,9 @@ def fit_epochs(spectra, model, shared=None, intercalibrate=True, wave_range=None
             warnings.warn(
                 f"the intercalibration is uncertain: median flux-scale error "
                 f"{100 * result.calibration_error:.1f}% per epoch (the shared narrow lines are weak). "
-                "This noise can hide real variability; compare with intercalibrate=False (the "
-                "pipeline flux calibration), e.g. for SDSS spectra")
+                "This noise can hide real variability; for calibrated spectra give the calibration error "
+                "(calibration_sigma, e.g. 0.06 for SDSS), or compare with intercalibrate=False (the "
+                "pipeline flux calibration)")
     if verbose:
         print(result.summary())
     return result

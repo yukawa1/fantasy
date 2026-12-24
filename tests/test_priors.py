@@ -158,13 +158,15 @@ def test_joint_fit_gradient_with_priors_is_exact():
     m = _model()
     m.add_prior(fa.Prior(["broad.fwhm", "broad.shift", "narrow.fwhm"], [3.6, 0., 2.6],
                          [[0.01, 1., 0.002], [1., 1e4, 1.], [0.002, 1., 0.01]], [True, False, True]))
-    prob = fa.fit_epochs(s, m, n_jobs=1, verbose=False)._prob
+    _gradient_is_exact(fa.fit_epochs(s, m, n_jobs=1, verbose=False)._prob)
+
+
+def _gradient_is_exact(prob):
     t = np.array([p.value for p in prob.free])
     r, g, d, items = prob.normal(t)
     N = np.zeros((t.size,) * 2)
     for fc, M in items:
         N[np.ix_(fc, fc)] += M
-    assert np.allclose(np.diag(N), d)
     J = np.zeros((r.size, t.size))
     for k in range(t.size):
         h = 1e-5 * max(abs(t[k]), 1)
@@ -173,8 +175,28 @@ def test_joint_fit_gradient_with_priors_is_exact():
         b[k] -= h
         J[:, k] = (prob.normal(a)[0] - prob.normal(b)[0]) / (2 * h)
     sc = np.sqrt(d)
+    assert np.allclose(np.diag(N), d)
     assert np.allclose((J.T @ J) / np.outer(sc, sc), N / np.outer(sc, sc), atol=1e-4)
     assert np.allclose(J.T @ r / sc, g / sc, atol=1e-3 * np.linalg.norm(r))
+
+
+def test_known_flux_calibration_steadies_the_scales():
+    s = _epochs([4000.] * 4, 4.0)
+    scale = lambda me: np.array([e.scale for e in me.epochs])
+    free = fa.fit_epochs(s, _model(), n_jobs=1, verbose=False)
+    known = fa.fit_epochs(s, _model(), n_jobs=1, verbose=False, calibration_sigma=0.02)
+    # relative to the reference, two errors of 2% each
+    assert np.all(np.abs(np.log(scale(known))) < 4 * 0.02 * np.sqrt(2))
+    assert np.std(scale(known)) < np.std(scale(free))
+    errs = [e.scale_err for k, e in enumerate(known.epochs) if k != known.reference]
+    assert 0 < max(errs) < 1.05 * 0.02 * np.sqrt(2)
+    # a very uncertain calibration gives the fit without one
+    loose = fa.fit_epochs(s, _model(), n_jobs=1, verbose=False, calibration_sigma=100.)
+    assert np.allclose(scale(loose), scale(free), rtol=1e-2)
+    _gradient_is_exact(fa.fit_epochs(s, _model().set_prior("broad.fwhm", 4000, 0.1, log=True), n_jobs=1,
+                                     verbose=False, calibration_sigma=0.05)._prob)
+    with pytest.raises(ValueError, match="calibration_sigma"):
+        fa.fit_epochs(s, _model(), intercalibrate=False, calibration_sigma=0.05)
 
 
 def test_epoch_scatter_sets_how_far_epochs_move():

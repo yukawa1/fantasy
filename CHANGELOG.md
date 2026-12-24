@@ -8,6 +8,8 @@
   which learns them, with their correlations, from fits of other objects. The fit and its covariance, Monte Carlo and MCMC
   errors include them; `result.prior_table()` shows how much came from the data. Models without priors fit as before.
 - `fa.fit_epochs` applies a prior once to the object; the epochs scatter around the object's value (`epoch_scatter`).
+- `fa.fit_epochs(..., calibration_sigma=0.06)`: how well the flux calibration is known. Without it the scales come from the
+  narrow lines alone, which on noisy spectra can put them off by a factor of two.
 - `benchmark/recovery.py`: fits 96 bright SDSS quasars, adds noise and measures how well the fits recover them.
 
 ### Fixed

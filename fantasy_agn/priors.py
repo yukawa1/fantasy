@@ -208,9 +208,13 @@ class _JointPrior:
     epoch. A parameter shared by the epochs is that of the object. One that is free in every epoch gets an
     object value of its own (``object.<name>``, fitted too): the prior acts on it, and the epochs scatter
     around it with ``scatter`` times the width of the prior.
+
+    ``calibration`` = (names of the flux scales, sigma) adds what is known about the flux calibration: each
+    spectrum has its own error of ``sigma`` (a fraction). The scales are relative to the reference epoch, whose
+    error they share: ``reference.calibration``, log10 of the inverse of its factor.
     """
 
-    def __init__(self, model, names, scatter):
+    def __init__(self, model, names, scatter, calibration=None):
         """:param names: {parameter: its joint name in each epoch}; adds nothing yet (see ``parameters``)."""
         self.scatter, self.blocks = float(scatter), []
         free_root = {n: root for n, (root, _, _) in model.params._resolve().items()}
@@ -220,11 +224,18 @@ class _JointPrior:
                 continue
             own = [names[n][0] != n and free_root[n] is not None for n in prior.names]
             self.blocks.append((prior, own, [names[n] for n in prior.names]))
+        self.calibration = calibration
+
+    def __bool__(self):
+        return bool(self.blocks or self.calibration)
 
     def parameters(self):
         """[(name, starting value, description)] of the object values (log10 where the prior is)."""
-        return [(f"object.{n}", m, f"{'log10 of ' if lg else ''}the object's {n}, around which the epochs scatter")
-                for prior, own, _ in self.blocks for n, m, lg, o in zip(prior.names, prior.mean, prior.log, own) if o]
+        out = [(f"object.{n}", m, f"{'log10 of ' if lg else ''}the object's {n}, around which the epochs scatter")
+               for prior, own, _ in self.blocks for n, m, lg, o in zip(prior.names, prior.mean, prior.log, own) if o]
+        if self.calibration:
+            out.append(("reference.calibration", 0.0, "log10 of the flux-calibration error shared by all scales"))
+        return out
 
     def bind(self, joint_names, T, n_epochs):
         """The map from the joint free parameters, once they are known."""
@@ -241,6 +252,12 @@ class _JointPrior:
                 obj = np.array([idx[i] for i in mine])
                 for k in range(n_epochs):
                     self.items.append((k, np.array([pos[joint[i][k]] for i in mine]), prior.log[mine], W, None, obj))
+        if self.calibration:
+            scales, sigma = self.calibration
+            W, common = np.array([[np.log(10) / sigma]]), np.array([pos["reference.calibration"]])
+            self.items.append((0, common, np.array([False]), W, np.zeros(1), None))
+            for k in range(1, n_epochs):             # epoch 0 is the reference: its scale is 1
+                self.items.append((k, np.array([pos[scales[k]]]), np.array([True]), W, None, common))
 
     def start(self, full):
         """Object values: the median of the epochs."""

@@ -38,4 +38,14 @@ scatter around it with ``epoch_scatter`` times the width of the prior::
 ``epoch_scatter`` is an assumption, not a fitted number. A small value suppresses real changes of the line width
 between epochs, so check that the variability you report does not depend on it.
 
+Flux calibration
+================
+
+By default the flux scale of each epoch comes from the narrow lines alone. When they are weak, a scale can be wrong
+by a factor of two, and every flux of that epoch with it. Give the accuracy of the flux calibration when it is known::
+
+    me = fa.fit_epochs(spectra, model, calibration_sigma=0.06)    # each spectrum is calibrated to 6%
+
+The narrow lines then only correct what they measure better than that.
+
 ``fa.robustness``, ``fa.profile_likelihood`` and ``fa.link_test`` refuse a model with priors.

@@ -4,4 +4,4 @@
 well the noisy fits give back the bright values. Run `download`, `bright`, `single`, `epochs` and `report` in turn.
 
 `rms_ratio` compares each method with the first one (below 1 is better), with a 95% range from a bootstrap over quasars.
-`within_1_sigma` should be 0.68. The epochs are noisy copies of one spectrum, so they test precision, not variability.
+`within_1_sigma` should be 0.68. The epochs are noisy copies of one spectrum with a flux-calibration error of 6% each, so they test precision, not variability.
