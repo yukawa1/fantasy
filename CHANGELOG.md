@@ -23,6 +23,9 @@
 - `benchmark/recovery.py`: fits 96 bright SDSS quasars, adds noise and measures how well the fits recover them.
 - `benchmark/repeat.py`: the same on real repeat spectra of SDSS-RM quasars, against their published light curves.
 - `benchmark/lags.py`: Hbeta lags of 34 SDSS-RM quasars from these light curves, against the published lags.
+- Prototype `fantasy_agn.orbits.fit_orbits`: fits all spectra at once with gas orbiting one black hole. Not ready for science:
+  its lags are worse than those of `rm.response_lag` when the gas is unlike the model.
+- `benchmark/orbit_simulation.py`: masses and lags of that prototype on simulated quasars, with gas like and unlike the model.
 - `benchmark/lag_simulation.py`: lags of simulated quasars whose line comes from moving gas with known delays.
 
 ### Fixed

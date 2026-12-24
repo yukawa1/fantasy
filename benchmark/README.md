@@ -20,3 +20,6 @@ the published light curves. The published values are no truth: they come from th
 
 `lag_simulation.py` has a truth. The line comes from clouds on orbits, each with its own velocity and delay, observed with the
 epochs, noise and photometry of the real quasars. It compares a rigid line profile with one whose width may change.
+
+`orbit_simulation.py` tests the prototype `fantasy_agn/orbits.py`, which fits all spectra at once with orbiting gas, on gas like and
+unlike that of the model.

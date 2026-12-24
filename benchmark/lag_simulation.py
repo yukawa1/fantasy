@@ -8,6 +8,9 @@ photometry are those of the SDSS-RM quasars of lags.py.
     orbit      all gas orbits and responds alike
     breathing  gas farther out responds more, so the line gets narrower when it brightens
     inflow     half of the gas falls in
+    two zones  a flat inner disc and a thick outer cloud that hardly responds
+    lopsided   a disc denser on one side, whose clouds shine back at the centre
+    wind       gas that leaves the disc along a cone; its outer part fades when the continuum brightens
 
     python benchmark/repeat.py DIR download
     python benchmark/lag_simulation.py DIR [copies]
@@ -28,6 +31,8 @@ import fantasy_agn as fa
 from fantasy_agn import rm as rv
 
 KINDS = ("orbit", "breathing", "inflow")
+OTHER = ("two zones", "lopsided", "wind")          # gas unlike that of the model in fantasy_agn/orbits.py
+LIGHT_DAY, G_MSUN = 2.59020683712e10, 1.32712440018e11        # km, km^3 s^-2
 GRID = np.arange(4740.0, 5131.0)
 C_KMS = 299792.458
 
@@ -41,12 +46,29 @@ def walk(t, tau, rng):
 
 
 def clouds(kind, radius, fwhm, rng, n=4000):
-    """(delay in days, velocity in km/s, relative strength of the response) of each cloud, rest frame."""
+    """(delay in days, velocity in km/s, strength of the response, share of the flux) of each cloud and the black-hole mass."""
     r = np.clip(radius * (0.2 + 0.8 * rng.gamma(1 / 0.81, 0.81, n)), 0.1 * radius, 6 * radius)
-    tilt, phi = np.radians(rng.uniform(15, 45)), rng.uniform(0, 2 * np.pi, n)
-    height = np.arcsin(rng.uniform(-1, 1, n) * np.sin(np.radians(30)))
+    tilt, phi, thick = np.radians(rng.uniform(15, 45)), rng.uniform(0, 2 * np.pi, n), np.full(n, np.radians(30))
+    share, response = np.ones(n), np.full(n, 0.8)
+    if kind == "two zones":                        # a flat inner disc and a thick outer cloud that hardly responds
+        inner = rng.random(n) < 0.5
+        r = radius * np.where(inner, rng.uniform(0.15, 0.6, n), rng.uniform(1.0, 2.2, n))
+        thick, response = np.radians(np.where(inner, 8, 50)), np.where(inner, 1.1, 0.4)
+    if kind == "lopsided":                         # one side of the disc is denser
+        phi = np.where(rng.random(n) < 0.6, rng.normal(rng.uniform(0, 2 * np.pi), 0.9, n), phi)
+    height = np.arcsin(rng.uniform(-1, 1, n) * np.sin(thick))
+    orbital, radial, vertical = (r / radius) ** -0.5, np.zeros(n), np.zeros(n)
+    if kind == "wind":                             # gas leaves a disc along a cone and keeps its angular momentum
+        foot = radius * rng.uniform(0.3, 1.2, n)
+        climb = foot * rng.exponential(0.5, n)
+        r, height = np.hypot(foot + climb, climb), np.arctan2(climb, foot + climb) * rng.choice([-1, 1], n)
+        orbital = (foot / radius) ** -0.5 * foot / (foot + climb)
+        radial = (foot / radius) ** -0.5 * 1.2 * climb / (climb + foot)
+        response = np.where(climb > 0.6 * foot, -0.3, 0.9)                             # the thin outer wind is overionised
+        share = np.where(height < 0, 0.3, 1.0)                                         # the disc hides most of the far side
     toward_us = r * (np.cos(phi) * np.cos(height) * np.sin(tilt) + np.sin(height) * np.cos(tilt))
-    orbital, radial = (r / radius) ** -0.5, np.zeros(n)
+    if kind == "lopsided":
+        share = share * (1 - 0.6 * toward_us / r)                                      # clouds shine back at the centre
     turbulence = 0.15 * orbital * rng.normal(size=n)
     if kind == "inflow":
         falls = rng.random(n) < 0.5
@@ -54,18 +76,20 @@ def clouds(kind, radius, fwhm, rng, n=4000):
         orbital = np.where(falls, 0.3 * orbital, orbital)
     v = -radial * toward_us / r - orbital * np.sin(phi) * np.sin(tilt) + turbulence
     low, high = np.percentile(v, [16, 84])
-    response = np.clip(0.8 * (r / radius) ** 0.8, 0.1, 1.6) if kind == "breathing" else np.full(n, 0.8)
-    return r - toward_us, v * fwhm / 1.1 / (high - low), response
+    if kind == "breathing":
+        response = np.clip(0.8 * (r / radius) ** 0.8, 0.1, 1.6)
+    unit = fwhm / 1.1 / (high - low)                                                   # orbital speed at ``radius``, km/s
+    return r - toward_us, v * unit, response, share / share.sum(), np.log10(unit ** 2 * radius * LIGHT_DAY / G_MSUN)
 
 
 def simulate(folder, rm, kind, seed):
-    """(spectra, photometry, redshift, true mean delay in the rest frame, weighted by the response)"""
+    """(spectra, photometry, redshift, true mean delay in the rest frame, weighted by the response, log10 mass)"""
     lags, phot, _ = tables(folder)
     real, z, cont = load(folder, rm, every=1)[0], lags[rm][3], nightly(phot[rm])
     rng = np.random.default_rng([int(rm), seed])
     log = lambda a, b: 10 ** rng.uniform(np.log10(a), np.log10(b))
-    delay, v, response = clouds(kind, log(8, 45), log(2200, 6500), rng)
-    true = np.sum(response * delay) / response.sum()
+    delay, v, response, share, mass = clouds(kind, log(8, 45), log(2200, 6500), rng)
+    true = np.sum(share * response * delay) / np.sum(share * response)
     t = np.array([e.mjd for e in real])
     days = np.arange(min(t.min(), cont[0, 0]) - 12.4 * 45 * (1 + z) - 10, max(t.max(), cont[-1, 0]) + 5)
     change = rng.uniform(0.08, 0.2) * walk(days, log(60, 250), rng)
@@ -78,7 +102,7 @@ def simulate(folder, rm, kind, seed):
     spectra = []
     for e in real:
         light = 1 + response * at(e.mjd - delay * (1 + z))
-        line = np.histogram(4862.7 * (1 + v / C_KMS), edges, weights=light / v.size)[0]
+        line = np.histogram(4862.7 * (1 + v / C_KMS), edges, weights=light * share)[0]
         blur, w = 2.4 * rng.normal(1, 0.05), (GRID - 4900) / 200
         flux = level * (1 + 0.8 * at(e.mjd)) * (1 - 0.3 * w) + hbeta * gaussian_filter1d(line, 3)
         flux += peak(4862.7, blur, 0.1 * oiii) + peak(4960.3, blur, oiii / 3) + peak(5008.2, blur, oiii)
@@ -89,13 +113,13 @@ def simulate(folder, rm, kind, seed):
         spectra.append(fa.Spectrum(GRID, scale * (flux + rng.normal(size=GRID.size) * err), scale * err, rest_frame=True,
                                    mjd=e.mjd))
     error = cont[:, 2] / np.median(cont[:, 1])
-    return spectra, (cont[:, 0], 1 + at(cont[:, 0]) + rng.normal(size=error.size) * error, error), z, true
+    return spectra, (cont[:, 0], 1 + at(cont[:, 0]) + rng.normal(size=error.size) * error, error), z, true, mass
 
 
 def measure(job):
     folder, rm, kind, seed = job
     warnings.simplefilter("ignore")
-    spectra, cont, z, true = simulate(folder, rm, kind, seed)
+    spectra, cont, z, true, _ = simulate(folder, rm, kind, seed)
     rows = []
     for name, scatter in (("rigid profile", 0), ("free width", 0.05)):
         c = rv.hbeta_light_curve(spectra, width_scatter=scatter)
