@@ -6,7 +6,7 @@ PrepSpec), and the fits of epochs degraded to a signal-to-noise ratio of 4 with 
 as observed. The slopes of the first table cannot show whether a prior hides real changes: the errors of the
 published fluxes lower them, and so does their zero point, which differs between quasars. ``recovered`` in the last two tables can.
 
-    python benchmark/repeat.py DIR download  # 22 quasars, 660 spectra, about 140 MB
+    python benchmark/repeat.py DIR download  # 34 quasars, 1020 spectra, about 220 MB
     python benchmark/repeat.py DIR fit       # needs the priors of  recovery.py bright  and  single
     python benchmark/repeat.py DIR report
 """
@@ -32,6 +32,9 @@ QUASARS = "101 300 17 720 622 305 177 267 694 371 645 160".split()
 # the most variable ones, chosen from the published Hbeta light curves alone: scatter without the errors of at least 0.04 dex
 # and as large as the errors, z < 0.8, signal-to-noise ratio above 4
 VARIABLE = "772 338 399 191 601 371 160 377 645 779 265 775 776".split()
+# all with a published Hbeta lag, z < 0.8, signal-to-noise ratio above 4
+LAGGED = ("772 399 779 377 338 191 601 371 160 645 265 775 776 101 300 17 720 622 305 177 267 694 316 272 320 781 790 840 "
+          "782 229 301 551 33 589").split()
 EVERY = QUASARS + [q for q in VARIABLE if q not in QUASARS]
 METHODS = ["as observed: one by one", "as observed: joint + prior", "as observed: joint + prior + strengths",
            "S/N 4: one by one", "S/N 4: one by one + prior", "S/N 4: joint + prior", "S/N 4: joint + prior + strengths"]
@@ -86,7 +89,7 @@ def download(folder):
     with open(lags) as fh:
         for ln in fh:
             c = [v.strip() for v in ln.split("\t")]
-            if len(c) > 8 and c[4].startswith("J14") and c[2] in EVERY:
+            if len(c) > 8 and c[4].startswith("J14") and c[2] in LAGGED:
                 place[c[2]] = float(c[5]), float(c[6])
     jobs = []
     for plate, mjds in EPOCHS.items():
@@ -118,9 +121,9 @@ def values(r):
     return [m["flux"], m["fwhm"], m["sigma"], r.continuum(5100.0)[0]]
 
 
-def load(folder, rm):
-    """Every second epoch in the rest frame: (as observed, degraded to a signal-to-noise ratio of 4)."""
-    spectra = [fa.read(f) for f in sorted(glob.glob(os.path.join(folder, "sp", f"{rm}-*.fits")))[::2]]
+def load(folder, rm, every=2):
+    """Every second epoch (or ``every``) in the rest frame: (as observed, degraded to a signal-to-noise ratio of 4)."""
+    spectra = [fa.read(f) for f in sorted(glob.glob(os.path.join(folder, "sp", f"{rm}-*.fits")))[::every]]
     z = float(np.median([s.z for s in spectra]))       # one redshift, or the epochs would shift
     epochs, low = [], []
     for k, s in enumerate(spectra):

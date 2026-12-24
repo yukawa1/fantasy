@@ -12,3 +12,7 @@ well the noisy fits give back the bright values. Run `download`, `bright`, `sing
 `repeat.py` does the comparison on real epochs of 12 SDSS-RM quasars, against the published Hβ light curves
 (Grier et al. 2017). A second sample holds the 13 quasars
 whose published Hβ flux varies most, for how much of a real change comes back.
+
+`lags.py` measures the Hβ lags of 34 of these quasars from the fits, from a sum over the line and from the published light
+curves, with the same photometry and the same methods, and compares them with the published lags. On these data the joint fit
+does not give better lags than the sum: its light curves are about twice as noisy as the published ones.
