@@ -79,6 +79,9 @@ class _Marginal:
         s = prob.err * np.sqrt(self.scale)
         rhs = (prob.y - (f - JL @ t[prob.linear])) / s
         A = JL[:, self.order] / s[:, None]
+        if prob.prior.n_strength:
+            Ap, bp = prob.prior.amplitude_rows(prob.linear)
+            A, rhs = np.vstack([A, Ap[:, self.order]]), np.r_[rhs, bp]
         norm = np.sqrt((A ** 2).sum(axis=0))
         if not np.all(norm > 0) or not np.all(np.isfinite(f)):
             return -np.inf, None, None
@@ -92,7 +95,7 @@ class _Marginal:
         lp = (-0.5 * (rhs @ rhs - v @ v) - np.log(np.diag(L)).sum() - np.log(norm).sum()
               + logsumexp(logw) - np.log(len(logw)))
         if prob.prior:
-            lp += prob.prior.log_density(t)
+            lp += prob.prior.log_density(t, strengths=False)
         return (lp if np.isfinite(lp) else -np.inf), draws / norm, logw
 
 

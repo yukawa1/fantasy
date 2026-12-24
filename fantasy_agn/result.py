@@ -171,7 +171,11 @@ class FitResult:
         """
         rows, sig = [], self._sigma()
         for prior in getattr(self.model, "priors", ()):
-            for n, m, s, lg in zip(prior.names, prior.mean, prior.sigma, prior.log):
+            centre, width = prior.mean, prior.sigma
+            if hasattr(prior, "reference"):                      # strengths: in units of the reference amplitude
+                centre = centre * self.full[self.model.params.index(prior.reference)]
+                width = width * prior.scale(self.spectrum.flux[self.mask])
+            for n, m, s, lg in zip(prior.names, centre, width, prior.log):
                 i = self.model.params.index(n)
                 v, e = self.full[i], self._param_error(i, sig)
                 u, e = (np.log10(v), e / (v * np.log(10))) if lg else (v, e)

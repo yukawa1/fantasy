@@ -17,14 +17,18 @@ or learned from fits of other objects with the same model::
     model.add_prior(fa.load_prior("hbeta_prior.json"))
 
 The fit then minimises chi2 plus the prior term, and the covariance, Monte Carlo and MCMC errors
-include it. Limits still apply. Line and continuum amplitudes cannot have a prior: they are solved
-exactly at every step.
+include it. Limits still apply.
+
+Line and continuum amplitudes are solved exactly at every step, so they cannot have such a prior. Their
+strengths relative to the continuum can have one of their own, see :class:`StrengthPrior`::
+
+    model.add_prior(fa.learn_strength_prior(results))
 """
 import json
 
 import numpy as np
 
-__all__ = ("Prior", "learn_prior", "load_prior")
+__all__ = ("Prior", "StrengthPrior", "learn_prior", "learn_strength_prior", "load_prior")
 
 PRIOR_FORMAT = 1
 
@@ -81,6 +85,8 @@ class Prior:
             raise ValueError("not a FANTASY prior")
         if int(d.get("fantasy_prior", 1)) > PRIOR_FORMAT:
             raise ValueError("this prior was saved by a newer FANTASY version")
+        if d.get("kind") == "strength":
+            return StrengthPrior(d["names"], d["mean"], d["cov"], d["reference"], d["level"], d.get("info", ""))
         return cls(d["names"], d["mean"], d["cov"], d.get("log", False), d.get("info", ""))
 
     def save(self, path):
@@ -95,8 +101,61 @@ class Prior:
         return "\n".join([f"Prior({len(rows)} parameters)" + (f": {self.info}" if self.info else "")] + rows)
 
 
+class StrengthPrior:
+    """
+    A Gaussian prior on amplitudes relative to one of them, normally the continuum.
+
+    Without one, every amplitude may take any value from zero upwards with the same probability. On a noisy
+    spectrum each undetected line then takes a little flux, and together they take it from the continuum.
+
+    For the amplitudes ``a`` and the reference ``c`` the prior is a ~ N(mean * c, cov * s^2), cut at the limits
+    of the amplitudes. The scale ``s`` is ``level`` times the median flux of the fitted pixels, an estimate of
+    ``c`` that stays fixed during the fit: the amplitudes keep a Gaussian posterior and are still solved exactly.
+
+    :param names: amplitude parameters.
+    :param mean, cov: of a / c (the equivalent width in Angstrom, for lines of a continuum at its pivot).
+    :param reference: the amplitude they are relative to; it has no prior itself.
+    :param level: typical ratio of the reference to the median flux of the fitted pixels.
+    """
+
+    def __init__(self, names, mean, cov, reference="continuum.amp", level=1.0, info=""):
+        base = Prior(names, mean, cov, False, info)              # checks the shapes and the covariance
+        self.names, self.mean, self.cov, self.log, self.info = base.names, base.mean, base.cov, base.log, base.info
+        self.reference, self.level = str(reference), float(level)
+        if self.reference in self.names:
+            raise ValueError("the reference amplitude cannot have a prior relative to itself")
+        if not self.level > 0:
+            raise ValueError("level must be positive")
+
+    @property
+    def sigma(self):
+        return np.sqrt(np.diag(self.cov))
+
+    def scale(self, flux):
+        """The scale of the widths of the prior for a spectrum with these fitted fluxes."""
+        return self.level * max(float(np.median(flux)), 1e-3 * float(np.median(np.abs(flux))), 1e-300)
+
+    def restricted(self, names):
+        k = [i for i, n in enumerate(self.names) if n in names]
+        if not k:
+            return None
+        return StrengthPrior([self.names[i] for i in k], self.mean[k], self.cov[np.ix_(k, k)], self.reference,
+                             self.level, self.info)
+
+    def to_dict(self):
+        return {"fantasy_prior": PRIOR_FORMAT, "kind": "strength", "names": self.names, "mean": self.mean.tolist(),
+                "cov": self.cov.tolist(), "reference": self.reference, "level": self.level, "info": self.info}
+
+    save = Prior.save
+
+    def __repr__(self):
+        rows = [f"  {n}: {m:.4g} +- {s:.3g}" for n, m, s in zip(self.names, self.mean, self.sigma)]
+        return "\n".join([f"StrengthPrior({len(rows)} amplitudes, relative to {self.reference})"
+                          + (f": {self.info}" if self.info else "")] + rows)
+
+
 def load_prior(path):
-    """Read a prior written by :meth:`Prior.save`."""
+    """Read a prior written by its ``save``."""
     with open(path) as fh:
         return Prior.from_dict(json.load(fh))
 
@@ -148,15 +207,63 @@ def learn_prior(results, names=None, shrink=0.2, info=None):
     return Prior(names, mean, cov, log, f"learned from {len(results)} fits" if info is None else info)
 
 
+def learn_strength_prior(results, names=None, reference="continuum.amp", shrink=0.2, clip=2.5, info=None):
+    """
+    The distribution of the line and FeII strengths relative to the continuum over fits of many objects.
+
+    :param results: FitResults of the same model, of well-measured spectra.
+    :param names: amplitudes to include (default: all that are free in some fit and not always zero).
+    :param shrink: as in :func:`learn_prior`.
+    :param clip: values beyond the ``clip`` and 100 - ``clip`` percentiles are set to these, so that a few
+        extreme objects or failed fits do not set the width.
+    """
+    results = list(results)
+    if not results:
+        raise ValueError("no fits to learn from")
+    if names is None:
+        names = [p.name for p in results[0].model.params if p.linear and p.tie is None and p.name != reference
+                 and any(r.model.params[p.name].free for r in results)]
+    names = list(names)
+    ref = np.array([r.model.params[reference].value for r in results], float)
+    level = np.array([r.spectrum.flux[r.mask] for r in results], dtype=object)
+    level = np.array([v / np.median(f) for v, f in zip(ref, level)])
+    use = (ref > 0) & np.isfinite(level) & (level > 0)
+    if use.sum() < 10:
+        raise ValueError(f"{int(use.sum())} fits with a positive {reference} are too few: use at least 10")
+    X = np.array([[r.model.params[n].value for n in names] for r in results], float)[use] / ref[use, None]
+    X = np.clip(X, *np.percentile(X, [clip, 100 - clip], axis=0))
+    keep = X.std(axis=0) > 0
+    if not keep.any():
+        raise ValueError("no amplitude varies between the fits")
+    names, X = [n for n, k in zip(names, keep) if k], X[:, keep]
+    cov = np.atleast_2d(np.cov(X, rowvar=False))
+    var = np.diag(cov).copy()
+    # a line that is almost never there keeps some freedom
+    var = np.maximum(var, (0.05 * np.median(np.sqrt(var))) ** 2)
+    cov = (1 - shrink) * cov
+    cov[np.diag_indices_from(cov)] = var * (1 + 1e-6)
+    return StrengthPrior(names, X.mean(axis=0), cov, reference, float(np.median(level[use])),
+                         f"learned from {int(use.sum())} fits" if info is None else info)
+
+
 class _PriorTerm:
     """The priors of a model as extra rows of a least-squares problem in its free parameters."""
 
-    def __init__(self, model, T, c):
+    def __init__(self, model, T, c, flux):
         params = model.params
         self.blocks = []
+        B, b = [np.zeros((0, T.shape[1]))], [np.zeros(0)]          # strengths: rows B theta + b
         for prior in getattr(model, "priors", ()):
             prior = prior.restricted(set(params.names))
             if prior is None:
+                continue
+            if isinstance(prior, StrengthPrior):
+                prior = prior.restricted({n for n in prior.names if np.any(T[params.index(n)])})
+                if prior is not None:                # the amplitudes that the fit left free
+                    idx, ref = [params.index(n) for n in prior.names], params.index(prior.reference)
+                    W = np.linalg.inv(np.linalg.cholesky(prior.cov)) / prior.scale(flux)
+                    B.append(W @ (T[idx] - np.outer(prior.mean, T[ref])))
+                    b.append(W @ (c[idx] - prior.mean * c[ref]))
                 continue
             idx = np.array([params.index(n) for n in prior.names])
             if not np.any(T[idx]):
@@ -164,7 +271,9 @@ class _PriorTerm:
             W = np.linalg.inv(np.linalg.cholesky(prior.cov))
             self.blocks.append((idx, prior.mean, prior.log, W))
         self.T, self.c, self._names = T, c, params.names
-        self.n = sum(len(b[0]) for b in self.blocks)
+        self.B, self.b = np.vstack(B), np.concatenate(b)
+        self.n_strength = len(self.b)
+        self.n = sum(len(q[0]) for q in self.blocks) + self.n_strength
 
     def __bool__(self):
         return self.n > 0
@@ -180,15 +289,23 @@ class _PriorTerm:
                 du = np.where(log, 1 / (v * np.log(10)), 1.0)
             r.append(W @ (u - mean))
             J.append(W @ (du[:, None] * self.T[idx]))
-        r = np.concatenate(r)
+        r = np.concatenate(r + [self.B @ theta + self.b])
+        J.append(self.B)
         return (r if shift is None else r + shift), np.vstack(J)
 
-    def log_density(self, theta, gradient=False):
+    def amplitude_rows(self, linear, shift=None):
+        """(A, rhs): the strength priors as rows |A a - rhs|^2 of the linear problem of the amplitudes."""
+        s = 0.0 if shift is None else shift[self.n - self.n_strength:]
+        return self.B[:, linear], -(self.b + s)
+
+    def log_density(self, theta, gradient=False, strengths=True):
         """
         Log of the prior density per unit of the free parameters, for the samplers. A prior on log10(v) is a
         density in log10(v): per unit of v it is divided by v, or the samples would lean to large values.
         """
         r, J = self.rows(theta)
+        if not strengths:
+            r, J = r[:self.n - self.n_strength], J[:self.n - self.n_strength]
         full = self.T @ theta + self.c
         lp, grad, seen = -0.5 * float(r @ r), -J.T @ r, set()
         for idx, _, log, _ in self.blocks:
@@ -234,6 +351,8 @@ class _JointPrior:
     def __init__(self, model, names, scatter, calibration=None):
         """:param names: {parameter: its joint name in each epoch}; adds nothing yet (see ``parameters``)."""
         self.scatter, self.blocks = float(scatter), []
+        if any(isinstance(p, StrengthPrior) for p in model.priors):
+            raise ValueError("fit_epochs does not support strength priors yet: add only priors on widths and shifts")
         free_root = {n: root for n, (root, _, _) in model.params._resolve().items()}
         for prior in model.priors:
             prior = prior.restricted(set(model.params.names))

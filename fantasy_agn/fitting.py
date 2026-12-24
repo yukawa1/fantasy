@@ -38,7 +38,7 @@ class Problem:
         self._rows_lin = np.nonzero(np.any(TL != 0, axis=1))[0]
         self._TL = TL[self._rows_lin]
         self._cache = {}
-        self.prior = _PriorTerm(model, self.T, self.c)
+        self.prior = _PriorTerm(model, self.T, self.c, self.y)
         self.prior_shift = None           # Monte Carlo errors: the priors are perturbed like the data
 
     def full(self, theta):
@@ -126,6 +126,8 @@ class Problem:
                 dense.append(part)
         static_only = (A_s.T @ A_s, A_s.T @ r_s, float(r_s @ r_s))
         lb, ub = self.lb[L], self.ub[L]
+        strength = self.prior.amplitude_rows(L, self.prior_shift) if self.prior.n_strength else None
+
         def chi2(vals):
             t = theta.copy()
             t[ks] = vals
@@ -175,6 +177,9 @@ class Problem:
                     G[:, cols] += X.T
                     G[np.ix_(cols, cols)] += C.T @ C
                     b[cols] += C.T @ (r_s if d is None else r_s - d)
+            if strength is not None:
+                Ap, bp = strength
+                G, b, rr = G + Ap.T @ Ap, b + Ap.T @ bp, rr + float(bp @ bp)
             norm = np.sqrt(np.clip(np.diag(G), 0, None))
             norm[norm == 0] = 1.0
             Gn = G / np.outer(norm, norm)
@@ -202,12 +207,20 @@ class Problem:
         r = r[:self.y.size]
         return float(r @ r)
 
+    def scan_chi2(self, r):
+        """What solve_linear and scanner return, from the residuals of a solution: data and strength priors."""
+        k = self.prior.n_strength
+        return self.data_chi2(r) + (float(r[-k:] @ r[-k:]) if k else 0.0)
+
     def solve_linear(self, theta):
-        """Exact best amplitudes for the current nonlinear parameters."""
+        """Exact best amplitudes for the current nonlinear parameters, and their chi2 (with that of their priors)."""
         f, JL = self.evaluate_basis(theta)
         L = self.linear
         A = JL / self.err[:, None]
         rhs = (self.y - (f - JL @ theta[L])) / self.err
+        if self.prior.n_strength:
+            Ap, bp = self.prior.amplitude_rows(L, self.prior_shift)
+            A, rhs = np.vstack([A, Ap]), np.r_[rhs, bp]
         norm = np.sqrt((A ** 2).sum(axis=0))
         norm[norm == 0] = 1.0
         lb, ub = self.lb[L] * norm, self.ub[L] * norm
@@ -519,7 +532,7 @@ def _fit_stage(model, x, y, err, ctx, values, new_component=None, full_escape=Tr
     res = _least_squares(prob, theta)
     only = None if full_escape else new_component
     for _ in range(3):
-        start = _escape_local_minimum(prob, res.x, prob.data_chi2(res.fun), only=only)
+        start = _escape_local_minimum(prob, res.x, prob.scan_chi2(res.fun), only=only)
         if start is None:
             break
         new = _least_squares(prob, start)
@@ -729,6 +742,9 @@ def _projected_least_squares(prob, theta0, max_nfev=None, tol=1e-10):
             r = (f - prob.y) / prob.err
             _tick(r=r)
             J = J / prob.err[:, None]
+            if prob.prior:
+                rp, Jp = prob.prior.rows(t, prob.prior_shift)
+                r, J = np.r_[r, rp], np.vstack([J, Jp])
             # an amplitude at a bound is not projected out; "at" within rounding of the amplitudes' own size
             # (not of the allowed range: a large finite limit would count small interior amplitudes as bound)
             scale = np.max(np.abs(t[L])) if L.any() else 1.0
@@ -738,9 +754,6 @@ def _projected_least_squares(prob, theta0, max_nfev=None, tol=1e-10):
             if free.any():
                 Q = _column_space(J[:, free])
                 Jn = Jn - Q @ (Q.T @ Jn)
-            if prob.prior:                       # rows of their own; no amplitude has a prior
-                rp, Jp = prob.prior.rows(t, prob.prior_shift)
-                r, J, Jn = np.r_[r, rp], np.vstack([J, Jp]), np.vstack([Jn, Jp[:, N]])
             memo.clear()
             memo[key] = (t, r, Jn, J)
         return memo[key]
@@ -956,7 +969,7 @@ def _direct_search(prob, model, theta, given, guess, learned):
     start_method = "learned" if learned else "direct"
     if learned:
         # one cheap check for a better nearby solution instead of the full search
-        start = _escape_local_minimum(prob, res.x, prob.data_chi2(res.fun))
+        start = _escape_local_minimum(prob, res.x, prob.scan_chi2(res.fun))
         if start is not None:
             new = _least_squares(prob, start)
             if new.fun @ new.fun < res.fun @ res.fun:
@@ -965,7 +978,7 @@ def _direct_search(prob, model, theta, given, guess, learned):
     if guess:
         for _ in range(3):
             _phase("fit", "looking for a better minimum nearby")
-            start = _escape_local_minimum(prob, res.x, prob.data_chi2(res.fun))
+            start = _escape_local_minimum(prob, res.x, prob.scan_chi2(res.fun))
             if start is None:
                 break
             new = _least_squares(prob, start)

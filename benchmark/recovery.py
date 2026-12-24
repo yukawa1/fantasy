@@ -7,10 +7,10 @@ measures stability against noise and the size of the error bars, not physical tr
 
     python benchmark/recovery.py download            # 96 spectra, about 20 MB
     python benchmark/recovery.py bright              # fits of the bright spectra
-    python benchmark/recovery.py single              # noisy copies: without and with a learned prior
+    python benchmark/recovery.py single              # noisy copies: without and with learned priors
     python benchmark/recovery.py epochs [--n 24]     # 4 noisy copies as epochs: separate and joint fits
     python benchmark/recovery.py variability [--n 24]  # simulated epochs whose broad lines change width
-    python benchmark/recovery.py sampling [--n 32]     # noisy copies with a prior: full posteriors (marginal sampler)
+    python benchmark/recovery.py sampling [--n 32]     # noisy copies with priors: full posteriors (marginal sampler)
     python benchmark/recovery.py report
 
 The prior of each quasar is learned from the other folds only (5-fold), never from the quasar itself.
@@ -170,7 +170,8 @@ def coverage(out, names):
           f"{np.median([i['r_hat'] for i in info]):.3f}")
     return pd.DataFrame({"quantity": QUANTITIES, "n": len(have), "covariance_68": inside.mean(0),
                          "posterior_68": ((p[:, 1] <= truth) & (truth <= p[:, 3])).mean(0),
-                         "posterior_95": ((p[:, 0] <= truth) & (truth <= p[:, 4])).mean(0)})
+                         "posterior_95": ((p[:, 0] <= truth) & (truth <= p[:, 4])).mean(0),
+                         "bias_dex": np.nanmedian(np.log10(np.maximum(p[:, 2], 1e-3) / np.maximum(truth, 1e-3)), axis=0)})
 
 
 def store(file, obj):
@@ -199,19 +200,21 @@ def run(job):
             store(file, {"values": results(r), "result": r})
             return None
         with_prior = model.copy().add_prior(fa.load_prior(path(out, f"prior_{i % FOLDS}.json")))
+        with_strengths = with_prior.copy().add_prior(fa.load_prior(path(out, f"strength_{i % FOLDS}.json")))
         if step == "variability":
             store(file, variability(read(path(out, "bright", f"{name}.pkl"))["result"], model, with_prior, snr, i))
         elif step == "sampling":
             lo, out_ = noisy(s, snr, i), {}
             for m, o in (("covariance", {}), ("marginal", {"errors": "mcmc", "mcmc": {"sampler": "marginal"}, "seed": i})):
-                f = fa.fit(lo, with_prior, n_jobs=1, **o, **opt)
+                f = fa.fit(lo, with_strengths, n_jobs=1, **o, **opt)
                 out_[m] = results(f)
             draws = np.array([intervals(f, x) for x in f.samples[::4]])
             out_["percentiles"] = np.nanpercentile(draws, [2.5, 16, 50, 84, 97.5], axis=0)
             store(file, {**out_, "info": f.mcmc_info})
         elif step == "single":
             lo = noisy(s, snr, i)
-            store(file, {"flat": results(fa.fit(lo, model, **opt)), "prior": results(fa.fit(lo, with_prior, **opt))})
+            store(file, {"flat": results(fa.fit(lo, model, **opt)), "prior": results(fa.fit(lo, with_prior, **opt)),
+                         "prior + strengths": results(fa.fit(lo, with_strengths, **opt))})
         else:
             copies = [noisy(s, snr, 1000 * (k + 1) + i) for k in range(N_EPOCHS)]
             factors = np.exp(np.random.default_rng(i).normal(0, CALIBRATION, N_EPOCHS))
@@ -233,6 +236,8 @@ def learn(out, names):
         files = [path(out, "bright", f"{n}.pkl") for i, n in enumerate(names) if i % FOLDS != f]
         fits = [read(p)["result"] for p in files if os.path.exists(p)]
         fa.learn_prior(fits, info=f"{len(fits)} bright SDSS quasars, benchmark fold {f}").save(path(out, f"prior_{f}.json"))
+        fa.learn_strength_prior(fits, info=f"{len(fits)} bright SDSS quasars, benchmark fold {f}").save(
+            path(out, f"strength_{f}.json"))
 
 
 def compare(out, names, step, methods):
@@ -276,7 +281,7 @@ def main():
     out, names = os.path.expanduser(a.out), sample()
     os.makedirs(path(out, "spectra" if a.step in ("download", "report") else a.step), exist_ok=True)
     if a.step == "report":
-        for step, methods in (("single", ["flat", "prior"]), ("epochs", EPOCH_METHODS)):
+        for step, methods in (("single", ["flat", "prior", "prior + strengths"]), ("epochs", EPOCH_METHODS)):
             if os.path.isdir(path(out, step)) and os.listdir(path(out, step)):
                 print(f"\n## {step}\n")
                 print(compare(out, names, step, methods).round(3).to_string(index=False))

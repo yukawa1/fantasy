@@ -292,3 +292,85 @@ def test_marginal_sampler_gives_the_posterior_of_hmc():
             assert np.allclose(qa, qb, atol=0.2 * a.samples[:, i].std()), p.name
     with pytest.raises(ValueError, match="sampler"):
         fa.fit(s, m, errors="mcmc", mcmc={"sampler": "gibbs"}, verbose=False)
+
+
+def _strengths(level=1.0):
+    return fa.StrengthPrior(["narrow.Hb.flux", "narrow.[OIII]5007.flux", "broad.Hb.flux"], [3., 10., 60.],
+                            [[4., 5., 0.], [5., 25., 0.], [0., 0., 900.]], level=level)
+
+
+def test_strength_prior_enters_every_solver(tmp_path):
+    from fantasy_agn.fitting import Problem
+    m = _model().add_prior(_strengths()).set_prior("broad.fwhm", 4000, 0.1, log=True)
+    s = _spectrum(noise=10.0)
+    prob = Problem(m, s.wave, s.flux, s.err, s.context)
+    t = prob.theta_from_model()
+    chi2, best = prob.solve_linear(t)
+    assert chi2 == pytest.approx(prob.scan_chi2(prob.residuals(best)))
+    # the exact solution: no small change of an amplitude does better
+    for k in np.nonzero(prob.linear)[0]:
+        for h in (-1e-3, 1e-3):
+            q = best.copy()
+            q[k] = max(q[k] * (1 + h), 0.0)
+            assert prob.scan_chi2(prob.residuals(q)) >= chi2 - 1e-8 * chi2
+    k = [p.name for p in prob.free].index("broad.fwhm")
+    q = best.copy()
+    q[k] = 3100.0
+    assert prob.scanner(best, [k])(np.array([3100.0])) == pytest.approx(prob.solve_linear(q)[0], rel=1e-6)
+    J = prob.jacobian(best)
+    for i in range(best.size):
+        h = 1e-5 * max(abs(best[i]), 1)
+        a, b = best.copy(), best.copy()
+        a[i] += h
+        b[i] -= h
+        assert np.allclose((prob.residuals(a) - prob.residuals(b))[-4:] / (2 * h), J[-4:, i], atol=1e-5)
+    # kept in a file; gone with its component
+    m.priors[0].save(tmp_path / "p.json")
+    again = fa.load_prior(tmp_path / "p.json")
+    assert again.names == m.priors[0].names and np.allclose(again.cov, m.priors[0].cov) and again.level == 1.0
+    assert len(fa.Model.from_dict(m.to_dict()).priors) == 2
+    assert all(n.startswith("narrow") for n in m.copy().remove("broad").priors[0].names)
+    assert not any(hasattr(p, "reference") for p in m.copy().remove("continuum").priors)
+    with pytest.raises(ValueError, match="amplitude"):
+        _model().add_prior(fa.StrengthPrior(["broad.fwhm"], [1.], [1.]))
+    with pytest.raises(ValueError, match="strength priors"):
+        fa.fit_epochs(_epochs([4000.] * 2, 4.0), m, verbose=False)
+
+
+def test_strength_prior_holds_a_line_the_data_do_not_show():
+    s = _spectrum(noise=300.0)
+    wide = fa.fit(s, _model(), verbose=False)
+    r = fa.fit(s, _model().add_prior(_strengths()), verbose=False)
+    t = r.prior_table().set_index("parameter")
+    assert t.loc["narrow.Hb.flux", "from_data"] < 0.3 and abs(t.loc["narrow.Hb.flux", "pull"]) < 1.5
+    assert r.chi2 >= wide.chi2 - 1e-3
+    # and leaves a bright one alone
+    s = _spectrum(noise=1.0)
+    a, b = (fa.fit(s, x, verbose=False).measure("Hb", "broad")["flux"] for x in (_model(), _model().add_prior(_strengths())))
+    assert a == pytest.approx(b, rel=0.01)
+
+
+def test_samplers_agree_with_a_strength_prior():
+    m = _model().add_prior(_strengths()).set_prior("broad.fwhm", 4000, 0.1, log=True)
+    s = _spectrum(noise=40.0)
+    a = fa.fit(s, m, errors="mcmc", seed=1, n_jobs=1, mcmc={"n_samples": 1500}, verbose=False)
+    b = fa.fit(s, m, errors="mcmc", seed=1, n_jobs=1, mcmc={"sampler": "marginal", "n_samples": 1000}, verbose=False)
+    for i, p in enumerate(b.model.params):
+        if p.free:
+            qa, qb = (np.percentile(r.samples[:, i], [16, 50, 84]) for r in (a, b))
+            assert np.allclose(qa, qb, atol=0.2 * a.samples[:, i].std()), p.name
+
+
+def test_learned_strengths():
+    rng = np.random.default_rng(0)
+    fits = []
+    for k in range(12):
+        s = _spectrum(k, noise=1.0, flux=rng.uniform(300, 900))
+        fits.append(fa.fit(s, _model(), errors=None, verbose=False))
+    p = fa.learn_strength_prior(fits)
+    ew = [r.model.params["broad.Hb.flux"].value / r.model.params["continuum.amp"].value for r in fits]
+    i = p.names.index("broad.Hb.flux")
+    assert p.mean[i] == pytest.approx(np.mean(ew), rel=0.02) and p.sigma[i] == pytest.approx(np.std(ew, ddof=1), rel=0.1)
+    assert p.scale(fits[0].spectrum.flux[fits[0].mask]) == pytest.approx(fits[0].model.params["continuum.amp"].value, rel=0.2)
+    with pytest.raises(ValueError, match="too few"):
+        fa.learn_strength_prior(fits[:5])

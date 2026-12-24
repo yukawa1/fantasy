@@ -154,7 +154,7 @@ class Model:
             if p.tie and p.tie[0].startswith(name + "."):
                 p.tie = None
         left = [q.restricted(set(self.params.names)) for q in getattr(self, "priors", ())]
-        self.priors = [q for q in left if q is not None]
+        self.priors = [q for q in left if q is not None and getattr(q, "reference", None) in [None, *self.params.names]]
         return self
 
     # parameter editing shortcuts
@@ -198,12 +198,17 @@ class Model:
         Add a :class:`~fantasy_agn.priors.Prior`, e.g. one learned from other objects. Parameters the
         model does not have are left out; earlier priors of the same parameters are replaced.
         """
+        from .priors import StrengthPrior
         new = prior.restricted(set(self.params.names))
         if new is None:
             raise ValueError("the prior and the model have no parameter in common")
         amplitudes = [n for n in new.names if self.params[n].linear]
-        if amplitudes:
-            raise ValueError(f"amplitudes cannot have a prior: {', '.join(amplitudes)}")
+        if isinstance(new, StrengthPrior):
+            if len(amplitudes) < len(new.names) or new.reference not in self.params \
+                    or not self.params[new.reference].linear:
+                raise ValueError("a StrengthPrior is for amplitudes, relative to an amplitude of the model")
+        elif amplitudes:
+            raise ValueError(f"amplitudes cannot have a prior: {', '.join(amplitudes)} (see StrengthPrior)")
         kept = []
         for old in getattr(self, "priors", ()):
             old = old.restricted(set(old.names) - set(new.names))

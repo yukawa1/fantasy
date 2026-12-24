@@ -18,13 +18,26 @@ Or learned from fits of other, well-measured objects with the same model::
     model.add_prior(fa.load_prior("hbeta_prior.json"))
 
 The fit minimises χ² plus the prior term. ``result.chi2`` is that of the data alone. All three kinds of errors
-(covariance, Monte Carlo, MCMC) include the prior, and it is saved with the model. Amplitudes cannot have one.
+(covariance, Monte Carlo, MCMC) include the prior, and it is saved with the model. Amplitudes cannot have one; see
+`Line strengths`_ below.
 
 ``result.prior_table()`` shows what the data added. ``from_data`` is the fraction of the prior variance that the
 data removed: near 0 the value is that of the prior, not a measurement of this object.
 
 A learned prior describes the sample it came from. An unusual object (double-peaked or very narrow lines) is
 pulled towards that sample, so compare with a fit without the prior before you report it as ordinary.
+
+Line strengths
+==============
+
+Amplitudes cannot have a prior of the kind above, but their strengths relative to the continuum can::
+
+    strengths = fa.learn_strength_prior(results)          # the same bright fits
+    model.add_prior(strengths)
+
+Without it every line and FeII group may take any flux from zero upwards. On a noisy spectrum each one that is not
+detected still takes a little, and twenty of them together take it from the continuum: at a signal-to-noise ratio of 4
+the posterior of L5100 came out 26% too low.
 
 Sampling
 ========
@@ -37,12 +50,7 @@ integrates the amplitudes out::
 
 It takes a few minutes per spectrum. If it has not converged, raise ``thin`` (default 20) and ``n_warmup`` (4000).
 
-.. warning::
-
-   Do not use the posterior of a noisy spectrum for luminosities and fluxes yet, with either sampler. Every amplitude has
-   a flat prior from zero upwards, so each line or FeII group that is not detected still takes a little flux, and with
-   twenty of them the continuum comes out too low and the lines too strong. At a signal-to-noise ratio of 4 the median L5100
-   of the benchmark quasars is 26% too low, outside the 95% interval in 29 of 31 cases. Priors on amplitudes are needed to cure this.
+Sample a noisy spectrum only with a prior on the line strengths (see above).
 
 Several epochs
 ==============
@@ -65,5 +73,7 @@ by a factor of two, and every flux of that epoch with it. Give the accuracy of t
     me = fa.fit_epochs(spectra, model, calibration_sigma=0.06)    # each spectrum is calibrated to 6%
 
 The narrow lines then only correct what they measure better than that.
+
+``fa.fit_epochs`` does not support priors on line strengths yet.
 
 ``fa.robustness``, ``fa.profile_likelihood`` and ``fa.link_test`` refuse a model with priors.
