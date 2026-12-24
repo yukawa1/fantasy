@@ -52,6 +52,7 @@ from .lines import LINE_SETS, LINES, line_info, line_set, line_table, line_wavel
 from .model import Model, load_model
 from .multiepoch import MultiEpochResult, fit_epochs
 from .parameters import Parameter, ParameterSet
+from .priors import Prior, learn_prior, load_prior
 from .result import FitResult
 from .spectrum import Spectrum, read
 from .io import save, load
@@ -79,7 +80,7 @@ __all__ = [
     "BrokenPowerLaw", "Polynomial", "BalmerContinuum", "HostGalaxy", "StellarPopulation",
     "Extinction", "Absorption", "Blackbody", "Calibration",
     "templates", "desi", "sdss", "ozdes", "rm", "ml", "examples", "Component",
-    "Parameter", "ParameterSet", "LINES", "LINE_SETS", "line_set", "line_wavelength", "line_table", "lines_in", "line_info",
+    "Parameter", "ParameterSet", "Prior", "learn_prior", "load_prior", "LINES", "LINE_SETS", "line_set", "line_wavelength", "line_table", "lines_in", "line_info",
     "read_line_list",
     "fitzpatrick99",
 ]

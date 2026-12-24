@@ -162,6 +162,23 @@ class FitResult:
         return pd.DataFrame(rows, columns=["parameter", "value", "error", "min", "max",
                                            "unit", "status"])
 
+    def prior_table(self):
+        """
+        What the data added to the priors: for each parameter with a prior, its centre and width, the fitted
+        value and error, the distance from the centre in prior widths (``pull``) and ``from_data``, the
+        fraction of the prior variance that the data removed: near 0, the value is that of the prior. Widths
+        described by their logarithm have ``prior_sigma`` and ``error`` in dex.
+        """
+        rows, sig = [], self._sigma()
+        for prior in getattr(self.model, "priors", ()):
+            for n, m, s, lg in zip(prior.names, prior.mean, prior.sigma, prior.log):
+                i = self.model.params.index(n)
+                v, e = self.full[i], self._param_error(i, sig)
+                u, e = (np.log10(v), e / (v * np.log(10))) if lg else (v, e)
+                rows.append((n, 10 ** m if lg else m, s, v, e, (u - m) / s, float(np.clip(1 - (e / s) ** 2, 0, 1)), bool(lg)))
+        return pd.DataFrame(rows, columns=["parameter", "prior", "prior_sigma", "value", "error", "pull",
+                                           "from_data", "log"])
+
     @property
     def unmeasured_fluxes(self):
         """Line fluxes with an error at least as large as the flux: the data do not measure them."""
@@ -569,7 +586,9 @@ class FitResult:
         uses the same aperture. A contributing Lorentzian or Voigt damping wing
         has no finite intrinsic dispersion, so sigma is NaN unless you explicitly
         give a finite ``(vmin, vmax)`` within that range. Flux and FWHM are independent
-        of that choice. ``fwhm_fragile`` marks a shoulder at half-maximum.
+        of that choice. ``fwhm_fragile`` marks a shoulder at half-maximum. ``at_limit`` lists
+        the widths and shifts of these components that ended at a limit: the errors do not
+        include them, and are NaN where nothing else is left to vary.
         """
         if moment_window is not None:
             lo, hi = map(float, moment_window)
@@ -583,6 +602,14 @@ class FitResult:
                "damping_wings": damped}
         for k, a, e in zip(keys, val, err):
             out[k], out[k + "_err"] = float(a), float(e) if np.isfinite(a) else np.nan
+        # A width or shift that rests on a limit has no error of its own. When it fixes the result, the error
+        # comes out as zero (or its rounding), which is no measurement at all.
+        prefix = tuple(f"{c}." for c in comps)
+        out["at_limit"] = [n for n in self.at_limit if n.startswith(prefix)]
+        if out["at_limit"] and self.samples is None:
+            for k in ("fwhm", "sigma", "shift"):
+                if out[k + "_err"] <= 1e-5 * max(abs(out[k]), 1.0):
+                    out[k + "_err"] = np.nan
         from .fitcompare import fwhm_fragile
         out["fwhm_fragile"] = bool(np.isfinite(out["fwhm"]) and fwhm_fragile(v, profile(self.full) * np.sign(val[0]))[0])
         return out

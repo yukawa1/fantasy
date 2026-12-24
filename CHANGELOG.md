@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Priors on widths, shifts, slopes and ratios: `model.set_prior(...)`, `model.add_prior(...)`, and `fa.learn_prior(results)`,
+  which learns them, with their correlations, from fits of other objects. The fit and its covariance, Monte Carlo and MCMC
+  errors include them; `result.prior_table()` shows how much came from the data. Models without priors fit as before.
+- `fa.fit_epochs` applies a prior once to the object; the epochs scatter around the object's value (`epoch_scatter`).
+- `benchmark/recovery.py`: fits 96 bright SDSS quasars, adds noise and measures how well the fits recover them.
+
+### Fixed
+
+- `result.measure()` no longer gives an error of zero for a width, dispersion or shift fixed by a parameter at its limit: the
+  error is NaN, and the new `at_limit` entry names the parameters.
+- `uv sync --locked` failed because `uv.lock` still named version 2.2.0.
+
 ## 2.3.1
 
 ### Fixed

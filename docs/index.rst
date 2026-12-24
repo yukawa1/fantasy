@@ -46,6 +46,7 @@ If you are using this code in your research, please cite the following papers:
    Multi_epoch
    host
    uncertainties
+   priors
    fantasy_agn
 
 Indices and tables

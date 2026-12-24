@@ -1,0 +1,41 @@
+******
+Priors
+******
+
+A fit normally knows only the limits of each parameter. On a noisy spectrum that is not enough: widths and
+shifts drift to their limits. A prior adds what is known beforehand.
+
+One parameter at a time::
+
+    model = fa.presets.hbeta()
+    model.set_prior("broad.fwhm", 4000, 0.2, log=True)    # 4000 km/s, 0.2 dex
+    model.set_prior("narrow.shift", 0, 100)               # 0 +- 100 km/s
+
+Or learned from fits of other, well-measured objects with the same model::
+
+    prior = fa.learn_prior(results)                       # a list of FitResults
+    prior.save("hbeta_prior.json")
+    model.add_prior(fa.load_prior("hbeta_prior.json"))
+
+The fit minimises χ² plus the prior term. ``result.chi2`` is that of the data alone. All three kinds of errors
+(covariance, Monte Carlo, MCMC) include the prior, and it is saved with the model. Amplitudes cannot have one.
+
+``result.prior_table()`` shows what the data added. ``from_data`` is the fraction of the prior variance that the
+data removed: near 0 the value is that of the prior, not a measurement of this object.
+
+A learned prior describes the sample it came from. An unusual object (double-peaked or very narrow lines) is
+pulled towards that sample, so compare with a fit without the prior before you report it as ordinary.
+
+Several epochs
+==============
+
+In ``fa.fit_epochs`` a prior acts once on the object, not once per epoch. A width or shift that is free in every
+epoch gets an object value (``object.broad.fwhm`` in ``result.shared``, as log10 where the prior is), and the epochs
+scatter around it with ``epoch_scatter`` times the width of the prior::
+
+    me = fa.fit_epochs(spectra, model, epoch_scatter=0.3)
+
+``epoch_scatter`` is an assumption, not a fitted number. A small value suppresses real changes of the line width
+between epochs, so check that the variability you report does not depend on it.
+
+``fa.robustness``, ``fa.profile_likelihood`` and ``fa.link_test`` refuse a model with priors.

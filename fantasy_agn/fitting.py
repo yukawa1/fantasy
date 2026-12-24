@@ -16,6 +16,7 @@ from scipy.linalg import qr, solve_triangular
 from scipy.optimize import least_squares, lsq_linear, nnls
 
 from ._threads import SINGLE_THREADED, environment, n_threads
+from .priors import _PriorTerm
 from .progress import live, live_enabled, report
 from .result import FitResult
 
@@ -37,6 +38,8 @@ class Problem:
         self._rows_lin = np.nonzero(np.any(TL != 0, axis=1))[0]
         self._TL = TL[self._rows_lin]
         self._cache = {}
+        self.prior = _PriorTerm(model, self.T, self.c)
+        self.prior_shift = None           # Monte Carlo errors: the priors are perturbed like the data
 
     def full(self, theta):
         return self.T @ theta + self.c
@@ -184,12 +187,20 @@ class Problem:
         return chi2
 
     def residuals(self, theta):
+        """Residuals in units of the errors, followed by those of the priors, if any."""
         f, _ = self.evaluate(theta)
-        return (f - self.y) / self.err
+        r = (f - self.y) / self.err
+        return np.r_[r, self.prior.rows(theta, self.prior_shift)[0]] if self.prior else r
 
     def jacobian(self, theta):
         _, J = self.evaluate(theta)
-        return J / self.err[:, None]
+        J = J / self.err[:, None]
+        return np.vstack([J, self.prior.rows(theta)[1]]) if self.prior else J
+
+    def data_chi2(self, r):
+        """chi2 of the data alone from the residuals of a solution (without the prior rows)."""
+        r = r[:self.y.size]
+        return float(r @ r)
 
     def solve_linear(self, theta):
         """Exact best amplitudes for the current nonlinear parameters."""
@@ -508,7 +519,7 @@ def _fit_stage(model, x, y, err, ctx, values, new_component=None, full_escape=Tr
     res = _least_squares(prob, theta)
     only = None if full_escape else new_component
     for _ in range(3):
-        start = _escape_local_minimum(prob, res.x, float(res.fun @ res.fun), only=only)
+        start = _escape_local_minimum(prob, res.x, prob.data_chi2(res.fun), only=only)
         if start is None:
             break
         new = _least_squares(prob, start)
@@ -530,6 +541,7 @@ def _staged_fit(model, x, y, err, ctx):
         return None
     original = {p.name: (p.value, p.fixed) for p in model.params}
     stage = model.copy()
+    stage.priors = []                  # only a start: fit() refines it with the priors
     for c in extras:
         for p in stage.params.match(f"{c.name}.*"):
             if p.free:
@@ -660,7 +672,7 @@ def _least_squares(prob, theta0, max_nfev=None, tol=1e-10):
         return _projected_least_squares(prob, theta0, max_nfev, tol)
     def resid(theta):
         r = prob.residuals(theta)
-        _tick(r=r)
+        _tick(r=r[:prob.y.size])
         return r
 
     return least_squares(resid if _live_now() is not None else prob.residuals,
@@ -726,6 +738,9 @@ def _projected_least_squares(prob, theta0, max_nfev=None, tol=1e-10):
             if free.any():
                 Q = _column_space(J[:, free])
                 Jn = Jn - Q @ (Q.T @ Jn)
+            if prob.prior:                       # rows of their own; no amplitude has a prior
+                rp, Jp = prob.prior.rows(t, prob.prior_shift)
+                r, J, Jn = np.r_[r, rp], np.vstack([J, Jp]), np.vstack([Jn, Jp[:, N]])
             memo.clear()
             memo[key] = (t, r, Jn, J)
         return memo[key]
@@ -857,7 +872,7 @@ def _fit_body(spectrum, model, prob, good, x, y, err, theta, given, guess, learn
         if staged_job is not None:
             staged_job.cancel()
     theta = res.x.copy()
-    _tick(r=res.fun, force=True)                     # the converged model
+    _tick(r=res.fun[:y.size], force=True)            # the converged model
     # An amplitude kept because a wide profile would reach the fitted pixels can end with no effect on them at
     # the fitted width (a narrow line inside a masked band): nothing constrains it, so it is set to 0.
     idle = _idle_amplitudes(prob, theta)
@@ -879,8 +894,7 @@ def _fit_body(spectrum, model, prob, good, x, y, err, theta, given, guess, learn
     not_measured = [n for n, d in zip(model.params.names, only_dead) if d]
     unused = at_limit | dead
 
-    resid = res.fun
-    chi2 = float(resid @ resid)
+    chi2 = prob.data_chi2(res.fun)
     dof = max(x.size - len(theta), 1)
     rchi2 = chi2 / dof
     scale = max(rchi2, 1.0) if scale_errors else 1.0
@@ -891,13 +905,13 @@ def _fit_body(spectrum, model, prob, good, x, y, err, theta, given, guess, learn
         _phase("errors", {"covariance": "from the Jacobian", "mc": f"{n_mc} Monte Carlo fits",
                           "mcmc": "MCMC sampling"}.get(errors, ""))
     if errors in ("covariance", "mc"):
-        cov = _covariance(res.jac, unused) * scale
+        cov = _covariance(_scaled(res.jac, y.size, scale), unused)
         cov_full = prob.T @ cov @ prob.T.T
     mcmc_info = None
     if errors == "mc":
         samples = _monte_carlo(prob, theta, n_mc, np.sqrt(scale), seed, n_jobs)
     elif errors == "mcmc":
-        cov = _covariance(res.jac, unused) * scale
+        cov = _covariance(_scaled(res.jac, y.size, scale), unused)
         cov_full = prob.T @ cov @ prob.T.T
         samples, mcmc_info = _mcmc(prob, theta, scale, seed, n_jobs, **(mcmc or {}))
     elif errors not in (None, "covariance"):
@@ -933,10 +947,16 @@ def _direct_search(prob, model, theta, given, guess, learned):
         if new.fun @ new.fun < res.fun @ res.fun:
             new.nfev += res.nfev
             res = new
+    if guess and prob.prior:                 # the centre of the priors is another good start
+        t = _interior(prob.prior.start(res.x, prob.free, prob.lb, prob.ub), prob.lb, prob.ub, prob.linear)
+        new = _least_squares(prob, prob.solve_linear(t)[1])
+        if new.fun @ new.fun < res.fun @ res.fun:
+            new.nfev += res.nfev
+            res = new
     start_method = "learned" if learned else "direct"
     if learned:
         # one cheap check for a better nearby solution instead of the full search
-        start = _escape_local_minimum(prob, res.x, float(res.fun @ res.fun))
+        start = _escape_local_minimum(prob, res.x, prob.data_chi2(res.fun))
         if start is not None:
             new = _least_squares(prob, start)
             if new.fun @ new.fun < res.fun @ res.fun:
@@ -945,7 +965,7 @@ def _direct_search(prob, model, theta, given, guess, learned):
     if guess:
         for _ in range(3):
             _phase("fit", "looking for a better minimum nearby")
-            start = _escape_local_minimum(prob, res.x, float(res.fun @ res.fun))
+            start = _escape_local_minimum(prob, res.x, prob.data_chi2(res.fun))
             if start is None:
                 break
             new = _least_squares(prob, start)
@@ -1024,6 +1044,13 @@ def _at_limit(theta, lb, ub):
     return (np.abs(theta - lb) <= tol) | (np.abs(ub - theta) <= tol)
 
 
+def _scaled(J, n_data, scale):
+    """Jacobian with the errors of the ``n_data`` data rows inflated by sqrt(scale); the priors are left as given."""
+    if scale == 1.0:
+        return J
+    return np.vstack([J[:n_data] / np.sqrt(scale), J[n_data:]])
+
+
 def _covariance(J, exclude):
     """(J^T J)^-1 for the parameters not at a limit, via SVD."""
     n = J.shape[1]
@@ -1053,7 +1080,11 @@ class _Posterior:
     def __call__(self, t):
         f, J = self.prob.evaluate(t)
         r = (f - self.prob.y) / self.prob.err
-        return -0.5 * float(r @ r) / self.scale, -((J / self.prob.err[:, None]).T @ r) / self.scale
+        lp, grad = -0.5 * float(r @ r) / self.scale, -((J / self.prob.err[:, None]).T @ r) / self.scale
+        if self.prob.prior:
+            rp, Jp = self.prob.prior.rows(t)
+            lp, grad = lp - 0.5 * float(rp @ rp), grad - Jp.T @ rp
+        return lp, grad
 
 
 def _sampler_cov(prob, theta, scale):
@@ -1062,11 +1093,11 @@ def _sampler_cov(prob, theta, scale):
     parameter range for those it says nothing about (the width of a component
     without flux), and no wider than the range.
     """
-    J = prob.jacobian(theta)
-    cov = _covariance(J, ~J.any(axis=0)) * scale
+    J = _scaled(prob.jacobian(theta), prob.y.size, scale)
+    cov = _covariance(J, ~J.any(axis=0))
     span = prob.ub - prob.lb
     col = np.sqrt((J ** 2).sum(axis=0))
-    rough = np.where(np.isfinite(span), span / 4, np.where(col > 0, np.sqrt(scale) / np.where(col > 0, col, 1), np.abs(theta) + 1))
+    rough = np.where(np.isfinite(span), span / 4, np.where(col > 0, 1 / np.where(col > 0, col, 1), np.abs(theta) + 1))
     missing = np.diag(cov) <= 0
     cov[np.diag_indices_from(cov)] = np.where(missing, rough ** 2, np.diag(cov))
     sd = np.sqrt(np.diag(cov))
@@ -1117,12 +1148,14 @@ def _mc_worker(args):
     for s in seeds:
         rng = np.random.default_rng(s)
         prob.y = y0 + rng.normal(0.0, prob.err * noise_scale)
+        if prob.prior:
+            prob.prior_shift = rng.normal(size=prob.prior.n)
         prob._cache = {}
         # 1e-8 instead of 1e-10: the same errors (tested on SDSS-RM stratified fits), 1.3x fewer evaluations
         r = _least_squares(prob, theta, max_nfev=200, tol=1e-8)
         out.append(prob.full(r.x))
         failed += not r.success
-    prob.y = y0
+    prob.y, prob.prior_shift = y0, None
     return out, failed
 
 

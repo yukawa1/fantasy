@@ -282,6 +282,9 @@ def link_test(spectrum, linked, free, n_sim=0, seed=None, n_jobs=-1, **fit_optio
     :return: dict with T, dof, p_chi2, p_boot (NaN without simulations), the simulated T and the two fits.
     """
     from scipy.stats import chi2 as chi2_dist
+    from .priors import _refuse
+    for m in (linked, free):
+        _refuse(m, "link_test")
     fit_options = {"verbose": False, **fit_options}
     r_link, r_free = _run([(spectrum, linked, fit_options), (spectrum, free, fit_options)], n_jobs, "link test")
     for r in (r_link, r_free):
@@ -317,6 +320,8 @@ def profile_likelihood(spectrum, model, parameter, values, n_jobs=-1, **fit_opti
     value and the 1-sigma interval (dchi2 = 1, interpolated between grid points). ``at_grid_edge`` is True when
     dchi2 stays below 1 up to an end of the grid: the parameter is not measured on that side.
     """
+    from .priors import _refuse
+    _refuse(model, "profile_likelihood")
     fit_options = {"verbose": False, "errors": None, **fit_options}
     jobs = []
     for v in values:

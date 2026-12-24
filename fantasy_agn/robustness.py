@@ -309,6 +309,8 @@ def robustness(result, parameters=None, quantities=None, n_grid=12, starts=("war
     :param n_jobs: processes (default: all cores but one).
     :return: :class:`Robustness`
     """
+    from .priors import _refuse
+    _refuse(result.model, "robustness")
     from .predictive import _run
     spec, model = result.spectrum, result.model
     wave = spec.wave[result.mask]

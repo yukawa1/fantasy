@@ -8,7 +8,7 @@ from .parameters import ParameterSet
 
 __all__ = ("Model", "load_model")
 
-MODEL_FORMAT = 1         # version of the saved-model format (Model.to_dict)
+MODEL_FORMAT = 2         # version of the saved-model format (Model.to_dict): 2 has priors
 
 
 class Model:
@@ -27,6 +27,7 @@ class Model:
     def __init__(self, *components, wave_range=None):
         self.components = []
         self.params = ParameterSet()
+        self.priors = []              # Gaussian priors on widths, shifts, ... (fantasy_agn.priors)
         self.wave_range = wave_range  # default fitting window (used by fit)
         for c in components:
             self.add(c)
@@ -41,6 +42,8 @@ class Model:
                 self.add(c)
             for name, tie in ties.items():
                 self.params[name].tie = tie
+            for prior in getattr(component, "priors", ()):
+                self.add_prior(prior)
             return self
         if not isinstance(component, Component):
             raise TypeError(f"cannot add {type(component).__name__} to a Model")
@@ -71,8 +74,11 @@ class Model:
                    "fixed": bool(p.fixed),
                    "tie": None if p.tie is None else [p.tie[0], float(p.tie[1]), float(p.tie[2])]}
                   for p in self.params]
-        return {"fantasy_model": MODEL_FORMAT, "wave_range": _plain(self.wave_range),
-                "components": comps, "params": params}
+        out = {"fantasy_model": 1, "wave_range": _plain(self.wave_range),
+               "components": comps, "params": params}
+        if getattr(self, "priors", None):            # a version that would ignore them must refuse the file
+            out.update(fantasy_model=MODEL_FORMAT, priors=[p.to_dict() for p in self.priors])
+        return out
 
     @classmethod
     def from_dict(cls, d):
@@ -106,6 +112,9 @@ class Model:
                 to, factor, offset = q["tie"]
                 m.params.tie(q["name"], to, factor=factor, offset=offset)
         m.params._resolve()
+        from .priors import Prior
+        for q in d.get("priors") or []:
+            m.add_prior(Prior.from_dict(q))
         return m
 
     def save(self, path):
@@ -144,6 +153,8 @@ class Model:
         for p in self.params:
             if p.tie and p.tie[0].startswith(name + "."):
                 p.tie = None
+        left = [q.restricted(set(self.params.names)) for q in getattr(self, "priors", ())]
+        self.priors = [q for q in left if q is not None]
         return self
 
     # parameter editing shortcuts
@@ -166,6 +177,44 @@ class Model:
     def untie(self, pattern):
         """Free tied parameter(s) again (they keep their current value)."""
         self.params.untie(pattern)
+        return self
+
+    # ----------------------------------------------------------------- priors
+    def set_prior(self, pattern, mean, sigma, log=False):
+        """
+        Gaussian prior ``mean`` +- ``sigma`` on a width, shift, slope or ratio (replaces an earlier one
+        of this parameter). With ``log=True`` the logarithm is Gaussian: ``mean`` is still the value
+        (4000 for 4000 km/s) and ``sigma`` is in dex. ``pattern`` may contain wildcards.
+        """
+        from .priors import Prior
+        if log and not mean > 0:
+            raise ValueError("a logarithmic prior needs a positive mean")
+        for p in self.params.match(pattern):
+            self.add_prior(Prior(p.name, np.log10(mean) if log else mean, [sigma], log))
+        return self
+
+    def add_prior(self, prior):
+        """
+        Add a :class:`~fantasy_agn.priors.Prior`, e.g. one learned from other objects. Parameters the
+        model does not have are left out; earlier priors of the same parameters are replaced.
+        """
+        new = prior.restricted(set(self.params.names))
+        if new is None:
+            raise ValueError("the prior and the model have no parameter in common")
+        amplitudes = [n for n in new.names if self.params[n].linear]
+        if amplitudes:
+            raise ValueError(f"amplitudes cannot have a prior: {', '.join(amplitudes)}")
+        kept = []
+        for old in getattr(self, "priors", ()):
+            old = old.restricted(set(old.names) - set(new.names))
+            if old is not None:
+                kept.append(old)
+        self.priors = kept + [new]
+        return self
+
+    def clear_priors(self):
+        """Remove all priors."""
+        self.priors = []
         return self
 
     def set_profile(self, name, profile, **options):

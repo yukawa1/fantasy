@@ -22,6 +22,7 @@ from .fitting import (Problem, _at_limit, _fix_unconstrained, _interior, _prepar
                       _thread_map, fit_many)
 from .fitting import fit as fit_single
 from .parameters import Parameter, ParameterSet
+from .priors import _JointPrior
 from .progress import report
 from .result import FitResult
 
@@ -56,7 +57,7 @@ def _legendre_basis(x, wave_range, degree):
 class _JointProblem:
     def __init__(self, model, spectra, masks, shared, intercalibrate, calibration_degree=0, wave_range=None,
                  epoch_scaled=(), calibration_limit=0.3, calibration_groups=None, offset_limit=0.0,
-                 broadening_limit=0.0):
+                 broadening_limit=0.0, epoch_scatter=0.3):
         self.model = model
         self.n = len(spectra)
         self.data = [(s.wave[m], s.flux[m], s.err[m], s.context) for s, m in zip(spectra, masks)]
@@ -183,6 +184,12 @@ class _JointProblem:
                     if k != lead:
                         for j in range(1, self.cal_degree + 1):
                             joint[f"cal{j}@{k}"].tie = (f"cal{j}@{lead}", 1.0, 0.0)
+        # priors: on the object, with the epochs scattering around it (fantasy_agn.priors._JointPrior)
+        self.prior, self.prior_scale = None, 1.0
+        if getattr(model, "priors", None):
+            self.prior = _JointPrior(model, names, epoch_scatter)
+            for name, value, text in self.prior.parameters():
+                joint.add(Parameter(name, value, description=text))
         self.joint = joint
         jn = joint.names
         self.index = [np.array([jn.index(names[p.name][k]) for p in base]) for k in range(self.n)]
@@ -194,6 +201,8 @@ class _JointProblem:
         self.broad_index = [[jn.index(f"broadening@{k}")] if self.broadening_limit > 0 else [] for k in range(self.n)]
         T, c, self.free = joint.affine()
         self.T, self.c = sparse.csr_matrix(T), c
+        if self.prior is not None:
+            self.prior.bind(jn, self.T, self.n)
         self.lb = np.array([p.min for p in self.free])
         self.ub = np.array([p.max for p in self.free])
         self.linear = np.array([p.linear for p in self.free], bool)
@@ -378,6 +387,22 @@ class _JointProblem:
             np.add.at(g, fc, gk)
             np.add.at(d, fc, np.diag(Mk))
             items.append((fc, Mk))
+        if self.prior is not None:
+            # their rows follow those of the data; prior_scale undoes the later scaling of the covariance
+            extra = [r]
+            for k, rp, cols, Jp in self.prior.rows(full, np.sqrt(self.prior_scale)):
+                extra.append(rp)
+                np.add.at(g, cols, Jp.T @ rp)
+                Mp = Jp.T @ Jp
+                np.add.at(d, cols, np.diag(Mp))
+                fc, Mk = items[k]
+                both = np.union1d(fc, cols)
+                M = np.zeros((both.size, both.size))
+                a, b = np.searchsorted(both, fc), np.searchsorted(both, cols)
+                M[np.ix_(a, a)] += Mk
+                M[np.ix_(b, b)] += Mp
+                items[k] = (both, M)
+            r = np.concatenate(extra)
         return r, g, d, items
 
     def _evaluate(self, theta):
@@ -415,7 +440,7 @@ class _JointProblem:
 def fit_epochs(spectra, model, shared=None, intercalibrate=True, wave_range=None,
                errors="covariance", scale_errors=True, reference="snr", calibration_degree=0,
                epoch_scaled=(), rescale_errors=False, calibration_limit=0.3, calibration_groups=None,
-               wavelength_offsets=False, epoch_broadening=False, n_jobs=-1, verbose=True):
+               wavelength_offsets=False, epoch_broadening=False, epoch_scatter=0.3, n_jobs=-1, verbose=True):
     """
     Fit several epochs of one object jointly.
 
@@ -469,6 +494,12 @@ def fit_epochs(spectra, model, shared=None, intercalibrate=True, wave_range=None
         shared narrow lines measure it. Without it a difference of resolution changes the shared
         narrow lines' fit in every epoch and so its flux scale. The widths in the epochs' results are
         intrinsic: each epoch's spectrum carries its broadened resolution. ``result.broadening`` lists them.
+    :param epoch_scatter: for a model with priors (:mod:`fantasy_agn.priors`). A prior describes how
+        objects differ, so it is applied once to the object; a width or shift that is free in every epoch
+        scatters around the object's value with ``epoch_scatter`` times the width of the prior (0.3: for a
+        prior of 0.2 dex, 0.06 dex between epochs). It is an assumption, not a fit: check that the
+        variability you report does not depend on it. The object's values are ``object.*`` in
+        ``result.shared``, as log10 for priors on the logarithm.
     :param wave_range: fitted window (default: the model's).
     :param errors: 'covariance' or None.
     :param scale_errors: inflate errors by sqrt(reduced chi2) if > 1.
@@ -479,6 +510,8 @@ def fit_epochs(spectra, model, shared=None, intercalibrate=True, wave_range=None
     t0 = time.time()
     if errors not in ("covariance", None):
         raise ValueError("multi-epoch errors must be 'covariance' or None")
+    if not epoch_scatter > 0:
+        raise ValueError("epoch_scatter must be positive (share a parameter to keep it constant)")
     model = model.copy()
     if shared is None:
         shared = ("narrow.*",) + tuple(f"{c.name}.*" for c in model.components if c.kind == "host")
@@ -538,7 +571,7 @@ def fit_epochs(spectra, model, shared=None, intercalibrate=True, wave_range=None
     prob = _JointProblem(model, spectra, masks, shared, intercalibrate, calibration_degree, wave_range,
                          epoch_scaled=epoch_scaled, calibration_limit=calibration_limit,
                          calibration_groups=groups, offset_limit=offset_limit,
-                         broadening_limit=broadening_limit)
+                         broadening_limit=broadening_limit, epoch_scatter=epoch_scatter)
 
     full0 = np.zeros(len(prob.c))
     per_epoch = np.array([r.full for r in singles])
@@ -582,6 +615,8 @@ def fit_epochs(spectra, model, shared=None, intercalibrate=True, wave_range=None
             tot = np.sum(per_epoch[k, pos]) / scales[k]
             a = tot / tot0 if tot0 > 0 and tot > 0 else 1.0
             full0[prob.amp_index[k][j]] = 1.0 if k == 0 else float(np.clip(a, 0.06, 19.0))
+    if prob.prior is not None:
+        prob.prior.start(full0)
     jn = prob.joint.names
     theta0 = np.array([full0[jn.index(p.name)] for p in prob.free])
 
@@ -590,13 +625,17 @@ def fit_epochs(spectra, model, shared=None, intercalibrate=True, wave_range=None
     res = _levenberg_marquardt(prob, _interior(theta0, prob.lb, prob.ub, prob.linear))
     theta = res.x
     full = prob.full(theta)
-    chi2 = float(res.fun @ res.fun)
-    dof = max(res.fun.size - theta.size, 1)
+    resid = res.fun[:prob.rows[-1]]              # the data; the rows of the priors follow
+    chi2 = float(resid @ resid)
+    dof = max(resid.size - theta.size, 1)
     scale = max(chi2 / dof, 1.0) if scale_errors else 1.0
     limit = _at_limit(theta, prob.lb, prob.ub)
 
     cov_full = None
     offset_var, broad_var = {}, {}
+    if prob.prior is not None and scale > 1:     # the error bars of the data are inflated, the priors are not
+        prob.prior_scale = scale
+        res.jac = prob.normal(theta)[3]
     if errors == "covariance":
         blocks = _Blocks.from_epochs(len(theta), prob.group, ~limit, res.jac)
         per_epoch, shared_cov = blocks.covariance()
@@ -690,7 +729,7 @@ def fit_epochs(spectra, model, shared=None, intercalibrate=True, wave_range=None
                       "calibration_degree": int(calibration_degree or 0), "epoch_scaled": tuple(epoch_scaled),
                       "rescale_errors": bool(rescale_errors), "calibration_limit": calibration_limit,
                       "calibration_groups": calibration_groups, "wavelength_offsets": offset_limit or False,
-                      "epoch_broadening": broadening_limit or False}
+                      "epoch_broadening": broadening_limit or False, "epoch_scatter": epoch_scatter}
     if intercalibrate:
         errs = [e.scale_err for k, e in enumerate(in_order) if k != result.reference and np.isfinite(e.scale_err)]
         result.calibration_error = float(np.median(errs)) if errs else np.nan
