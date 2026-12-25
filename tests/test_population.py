@@ -95,3 +95,31 @@ def test_evidence_tells_a_line_that_follows_from_one_that_does_not():
     assert got[0]["unrelated"] < -3 < 0 < got[1]["unrelated"]
     assert got[0]["joint"].sum() == pytest.approx(1)
     assert got[0]["joint"].sum(axis=(1, 2)) == pytest.approx(got[0]["prob"])
+
+
+@pytest.mark.parametrize("spread, low", [(0.6, 0.75), (1.0, 0.5)])     # the widest spread of delays comes out too short
+def test_slow_changes_of_the_line_do_not_hide_its_lag(spread, low):
+    rng = np.random.default_rng(5)
+    days, t, tc = np.arange(-1500, 1500), np.sort(rng.uniform(0, 1500, 60)), np.sort(rng.uniform(-200, 1500, 150))
+
+    def walk(size, tau):
+        keep, out = np.exp(-1 / tau), size * rng.normal(size=days.size)
+        for i in range(1, days.size):
+            out[i] = keep * out[i - 1] + np.sqrt(1 - keep ** 2) * out[i]
+        return out
+
+    delays = np.arange(1, 1000)
+    weight = delays ** (1 / spread ** 2 - 1) * np.exp(-delays / (40 * spread ** 2))
+    ignored, allowed = [], []
+    for _ in range(12):
+        light, slow = walk(0.15, 200), walk(0.2, 1000)
+        response = np.convolve(light, np.append(0, weight / weight.sum()))[:days.size]
+        line = 1 + np.interp(t, days, response + slow) + rng.normal(0, 0.02, t.size)
+        curves = ((t, line, np.full(t.size, 0.02)),
+                  (tc, 1 + np.interp(tc, days, light) + rng.normal(0, 0.01, tc.size), np.full(tc.size, 0.01)))
+        ignored.append(rm.response_lag(*curves, max_lag=300, drivers=1, n_lags=25))
+        allowed.append(rm.response_lag(*curves, max_lag=300, drivers=1, n_lags=25, drift=(0, 0.1, 0.2, 0.4)))
+    off = [np.median([abs(np.log((r["tau_cen"] + 5) / 45)) for r in fits]) for fits in (ignored, allowed)]
+    assert off[1] < off[0]
+    assert sum(r["unrelated"] < 0 for r in allowed) > sum(r["unrelated"] < 0 for r in ignored)
+    assert low < np.median([r["tau_cen"] for r in allowed]) / 40 < 1.35

@@ -193,7 +193,7 @@ def _driver_fits(t, f, e, n=3):
     return list(best.values())[:n]
 
 
-def response_lag(line, continuum, max_lag=150.0, spreads=(0.3, 0.6, 1.0), n_lags=45, drivers=3):
+def response_lag(line, continuum, max_lag=150.0, spreads=(0.3, 0.6, 1.0), n_lags=45, drivers=3, drift=(0.0,), drift_time=1000.0):
     """
     Lag of a line that responds over a range of delays, as gas spread over a broad-line region does.
 
@@ -212,6 +212,10 @@ def response_lag(line, continuum, max_lag=150.0, spreads=(0.3, 0.6, 1.0), n_lags
     :param spreads: relative widths of the distribution of delays to average over.
     :param drivers: damping times of the continuum to average over, best first. 1 is three times as fast and gives the same lags on
         simulated quasars.
+    :param drift: sizes of slow changes of the line that do not follow the continuum, relative to its flux, to average over. Over
+        many seasons real lines have them, and a lag fitted without them can come out wrong with a small error. With them, the lag of
+        gas with the widest spread of delays comes out about 20% short.
+    :param drift_time: damping time of these changes, in the time unit of the light curves.
     :returns: dict with ``tau_cen`` (median), ``tau_err_lo`` and ``tau_err_hi`` (68%), ``tau_95``, ``lags`` and ``prob``. ``joint`` is the
         probability over lags, ``strengths`` (relative change of the line for that of the continuum) and ``spreads``. ``unrelated``
         is the log of the evidence that the line varies on its own, against that it follows the continuum: above 0 it speaks for
@@ -237,16 +241,21 @@ def response_lag(line, continuum, max_lag=150.0, spreads=(0.3, 0.6, 1.0), n_lags
     strength, extra = np.geomspace(0.1, 3, 24)[:, None, None], np.array([1.0, 1.4, 2.0])[None, :, None]
     apart, to_cont = t[:, None] - t, t[:, None] - tc
 
+    whiten = [np.linalg.inv(np.linalg.cholesky(np.diag(ye ** 2) + d ** 2 * np.exp(-np.abs(apart) / drift_time))) for d in drift]
+
     def log_like(cov, mean):
-        """For each strength, over the underestimate of the errors and the constant."""
-        # in units of the line errors, with the covariance diagonal
-        w, q = np.linalg.eigh(cov / ye[:, None] / ye)
-        data, pred, const = (q.T @ (v / ye) for v in (y, mean, np.ones(t.size)))
+        """For each strength, over the slow changes of the line, the underestimate of the errors and the constant."""
+        return np.logaddexp.reduce([one_drift(m, cov, mean) for m in whiten], axis=0) - np.log(len(whiten))
+
+    def one_drift(m, cov, mean):
+        # in units of the line errors and slow changes, with the covariance diagonal
+        w, q = np.linalg.eigh(m @ cov @ m.T)
+        data, pred, const = (q.T @ (m @ v) for v in (y, mean, np.ones(t.size)))
         iv = 1 / (strength ** 2 * np.maximum(w, 0) + extra ** 2)
         r = data - strength * pred
         hh, hr = (iv * const ** 2).sum(axis=-1), (iv * const * r).sum(axis=-1)
         ll = 0.5 * (np.log(iv).sum(axis=-1) - (iv * r * r).sum(axis=-1) + hr ** 2 / hh - np.log(hh)) - np.log(extra[..., 0])
-        return np.logaddexp.reduce(ll, axis=1)
+        return np.logaddexp.reduce(ll, axis=1) + np.log(np.diag(m)).sum()
 
     fits, alone = _driver_fits(tc, c, ce, drivers), []
     logp = np.empty((len(fits), len(spreads), n_lags, strength.size))

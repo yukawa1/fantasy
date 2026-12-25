@@ -27,6 +27,8 @@
   coming out too small.
 - `fa.rm.response_lag` also returns the probability over lags, strengths and spreads (`joint`) and the evidence that the line
   does not follow the continuum (`unrelated`).
+- `fa.rm.response_lag(..., drift=(0, 0.05, 0.1, 0.2, 0.4))`: allows for slow changes of the line that do not follow the continuum. Off
+  by default. Use it for light curves of several years: in SDSS-RM about a quarter of the quasars do not fit without it.
 - `benchmark/population_simulation.py`: whether that fit gives back a known relation, from simulated spectra with the noise of
   the SDSS-RM quasars, for one to seven seasons and for gas like and unlike that of the lag model.
 - `benchmark/recovery.py`: fits 96 bright SDSS quasars, adds noise and measures how well the fits recover them.
